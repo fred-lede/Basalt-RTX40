@@ -1,5 +1,9 @@
 # Basalt-RTX40
 
+> **Note:** This repository is a manual fork of
+> [FahadAlAlawi/Basalt-RTX40](https://github.com/FahadAlAlawi/Basalt-RTX40) — cloned and re-pushed, since a
+> direct fork on GitHub was not available.
+
 ### High-performance local AI inference for NVIDIA RTX 40-Series GPUs.
 
 **Basalt-RTX40** is an independent Ada Lovelace (`sm_89`) adaptation of
