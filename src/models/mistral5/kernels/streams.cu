@@ -5,7 +5,9 @@
 // add in a fixed order: a row's bits do not depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
 
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/prefill/mxfp8_scale.cuh"
 #include "q8_1_put.cuh"
 
 #include <cuda_fp16.h>
@@ -33,8 +35,9 @@ struct StepArgs {
     StreamRead read[2];
 };
 
-// A row a block of kSplit * kThreads threads, slice b of it threads b * kThreads .. and the sums in a fixed
-// order (a slice's warps in order, then the slices in order): every row count goes through this kernel on Ada.
+// step_kernel for many rows: a row a block of kSplit * kThreads threads (no cluster), slice b of it threads b * kThreads ..
+// and the sums in the same order (a slice's warps in order, then the slices in order), so the same bits.
+template <bool MX>
 __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const StepArgs a) {
     __shared__ float2 part[kSplit][kThreads / 32];
     __shared__ float2 slice_sum[kSplit];
@@ -74,7 +77,7 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
     if (a.reads == 0) return;
     float f[2][kStreams];
 #pragma unroll
-    for (int j = 0; j < 2; ++j)
+    for (int j = 0; j < (MX ? 1 : 2); ++j)
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) f[j][s] = j < a.reads ? sigmoidf(a.read[j].logit[s]) : 0.f;
     float o[2][kPer], ss[2] = {0.f, 0.f};
@@ -82,7 +85,7 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
     for (int k = 0; k < kPer; ++k) {
         const bool in = tt + k * kThreads < n;
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
+        for (int j = 0; j < (MX ? 1 : 2); ++j) {
             float t = 0.f;
             if (in)
 #pragma unroll
@@ -108,7 +111,7 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
     for (int b = 0; b < kSplit; ++b) tot.x += slice_sum[b].x, tot.y += slice_sum[b].y;
     const float inv[2] = {1.0f / sqrtf(tot.x / (float) W + a.eps), 1.0f / sqrtf(tot.y / (float) W + a.eps)};
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
+    for (int j = 0; j < (MX ? 1 : 2); ++j) {
         if (j >= a.reads) break;
         const StreamRead& rd = a.read[j];
 #pragma unroll
@@ -116,8 +119,17 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
             if (tt + k * kThreads >= n) break;
             const int i = base + tt + k * kThreads;
             const float y = o[j][k] * inv[j] * rd.norm[i];
-            rd.out[(size_t) r * W + i] = y;
-            if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);
+            const size_t col = (size_t) r * W + i;
+            if constexpr (MX) {
+                prefill::mxfp8::put_block(y, rd.out_mx, col, gridDim.x, W);
+            } else if (rd.out_bf16) {
+                // Each projection rounds the normed value directly, before it leaves the register.
+                rd.out_bf16[col] = bk::bf16_from_f32(y);
+                prefill::mxfp8::put_block(y, rd.out_mx, col, gridDim.x, W);
+            } else {
+                rd.out[col] = y;
+                if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);
+            }
         }
     }
 }
@@ -152,7 +164,11 @@ void stream_step(float* streams, const float* update, const float* update2, cons
         throw std::runtime_error("mistral5 stream_step: width, reads or update");
     StepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
     for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
-    bk::launch_pdl(step_rows_kernel, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
+    const bool gdp = n_reads && reads[n_reads - 1].out_bf16;
+    if (!gdp && n_reads == 1 && reads[0].out_mx)
+        bk::launch_pdl(step_rows_kernel<true>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
+    else
+        bk::launch_pdl(step_rows_kernel<false>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("mistral5 stream_step: ") + cudaGetErrorString(e));
 }

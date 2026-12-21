@@ -32,7 +32,8 @@ public:
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "museglimmer"}; }
     // A call is a message to the tool: <|start|>assistant to=NAME<|message|>, then
     // <atem:function_calls>\n<atem:invoke name="NAME">\n<atem:parameter name="KEY">VALUE</atem:parameter>\n...
-    // </atem:invoke>\n</atem:function_calls>, a string value as its text, any other as JSON.
+    // </atem:invoke>\n</atem:function_calls>, a string value as its text, any other as JSON. A later call opens a message
+    // of its own after <|eom|>.
     program::grammar::ToolForm tool_form() const override {
         program::grammar::ToolForm f;
         f.call_open = "<atem:function_calls>\n";
@@ -46,6 +47,9 @@ public:
         f.param_close = "</atem:parameter>\n";
         f.text_end = "</atem:parameter>";
         f.trigger = "<atem:function_calls>";
+        // several calls are messages of one reply: <|eom|>, then the next to the tool (the last ends on <|eot|>)
+        f.call_join = "<|eom|><|start|>assistant to=";
+        f.call_join_end = "<|message|>";
         return f;
     }
     PreTokenizer pretokenizer() const override { return {"museglimmer", pretok_museglimmer, true}; }
@@ -57,10 +61,12 @@ public:
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // --kv: the attention caches
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}}; }
-    // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain decode)
+    // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain
+    // decode); a native GGUF pack defaults to an 8-row window: its verify is compute-bound on Ada and 8 rows measured
+    // faster across sampled chat, prose and grammar (structured output gains little).
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 && draft_block(o.model) ? o.spec : 0;
-        return draft_block(o.model);
+        return default_spec(o.model);
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;
@@ -69,7 +75,7 @@ public:
             basalt::log::error("basalt museglimmer", "--spec %d: 0 (off) to %d", o.spec, kRows);
             return 2;
         }
-        if (!o.spec_given) o.spec = block;
+        if (!o.spec_given) o.spec = default_spec(o.model);
         if (o.spec >= 2 && block == 0) {
             basalt::log::warn("basalt museglimmer", "--spec %d off: the pack has no drafter", o.spec);
             o.spec = 0;
@@ -92,6 +98,15 @@ private:
         const core::Json* kv = !path.empty() && file.open(path, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
         const core::Json* n = kv ? kv->get("museglimmer.dflash.block_size") : nullptr;
         return n ? std::min(kRows, (int) n->num()) : 0;
+    }
+    // A native GGUF pack's verify is compute-bound on Ada: an 8-row window is the default there; NVFP4 keeps its block.
+    static int default_spec(const std::string& path) {
+        const int block = draft_block(path);
+        if (block <= 0) return 0;
+        core::ModelFile file;
+        std::string err;
+        const core::Json* kv = !path.empty() && file.open(path, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
+        return kv && kv->get("museglimmer.gguf_native") && block > 8 ? 8 : block;
     }
 };
 

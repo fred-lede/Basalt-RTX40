@@ -43,7 +43,7 @@ RTX 40-Series hardware.
 | **RTX 40-Series support**  | Adapted for NVIDIA Ada Lovelace (`sm_89`) GPUs.                                                                     |
 | **Flexible KV cache**      | **6 cache formats** let you balance memory use, precision and performance on supported models.                      |
 | **Speculative decoding**   | Supports model-specific drafting paths, including DFlash 2, MTP and other supported drafters.                       |
-| **Modern model support**   | Supports Qwen, Gemma, DeepSeek, Mistral, Inkling, GLM, ERNIE and other model families.                              |
+| **Modern model support**   | Supports Qwen, Gemma, DeepSeek, Mistral, Inkling, GLM, ERNIE, Muse Glimmer and other model families.                 |
 | **Complete serving stack** | OpenAI-compatible and Anthropic-compatible APIs, tool calling, thinking controls, vision and supported video input. |
 | **Arabic web console**     | Built-in Arabic interface with right-to-left layout, alongside English and other languages.                                             |
 | **Local inference**        | Run models on your own hardware rather than relying on a hosted inference service.                                  |
@@ -150,8 +150,11 @@ varies by model.
 - ERNIE-5.5-Flash
 - GLM-5.3-Flash
 - [Mistral 5 Nano](https://huggingface.co/FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40)
+- [Muse Glimmer 1.5 30B](docs/models/museglimmer.md)
 
 Mistral 5 Nano Preview is available as a 55.15 GiB MXFP4 pack from [FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40](https://huggingface.co/FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40). It runs on 16 GB RTX 40-Series cards with expert homes in system RAM, and supports text, images (`--vision dynamic`), tool calling, MTP drafting and context up to 1,048,576 tokens; see the [Mistral 5 Nano guide](docs/models/mistral5.md).
+
+Muse Glimmer 1.5 30B supports text, images and video with DFlash 2 drafting. NVFP4 and dense STQ (`PAIR1`) packs are available, and ready-made 16 GB IQ3_S packs are published as [normal](https://huggingface.co/FahadAlAlawi/Muse-Glimmer-1.5-30B-IQ3_S-Basalt-RTX40) and [uncensored](https://huggingface.co/FahadAlAlawi/Muse-Glimmer-1.5-30B-Uncensored-IQ3_S-Basalt-RTX40), each with text-only and text + vision files; see the [Muse Glimmer guide](docs/models/museglimmer.md).
 
 DeepSeek-V4.1-Flash packs are available from [FahadAlAlawi/DeepSeek-V4.1-Flash-1214-Basalt-RTX40](https://huggingface.co/FahadAlAlawi/DeepSeek-V4.1-Flash-1214-Basalt-RTX40): `DeepSeek-V4.1-Flash-1214-UD-IQ1_M` (about 260 GB) and the two-part native MXFP4 pack `DeepSeek-V4.1-Flash-1214-01` + `-02` (about 511 GB), each with the tokenizer, Engram table, DSpark drafter and vision projector.
 
@@ -276,20 +279,22 @@ non-interactive use and output details.
 Model packs are maintained by their respective authors and communities.
 Refer to each source for pack availability and licensing.
 
-| Model                 | Available pack(s)                                                             | Source                                                                               |
-|:----------------------|:------------------------------------------------------------------------------|:-------------------------------------------------------------------------------------|
-| Qwen4-35B-A3B         | `Qwen4-35B-A3B-NVFP4`, `Qwen4-35B-A3B-MXFP8`                                  | [Hugging Face](https://huggingface.co/FahadAlAlawi/Qwen4-35B-A3B-Basalt-RTX40)        |
-| Qwen4-35B-A3B Unbound | `Qwen4-35B-A3B-Unbound-NVFP4` (v1.4), PLE Q8_0 packs                          | [Hugging Face](https://huggingface.co/FahadAlAlawi/Qwen4-35B-A3B-Unbound-Basalt-RTX40) |
-| Qwen3.8-Flash-Next    | `Qwen3.8-FN-NVFP4-DQ6_K`, `Qwen3.8-FN-UD-IQ3_XXS`                             | [Hugging Face](https://huggingface.co/FahadAlAlawi/Qwen3.8-Flash-Next-Basalt-RTX40) |
-| DeepSeek-V4.1-Flash   | `DeepSeek-V4.1-Flash-1214-UD-IQ1_M`, `DeepSeek-V4.1-Flash-1214-01` + `-02`     | [Hugging Face](https://huggingface.co/FahadAlAlawi/DeepSeek-V4.1-Flash-1214-Basalt-RTX40) |
-| Qwen3.8-27B           | `Qwen3.8-27B-QUASAR-NVFP4`                                                    | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt)                     |
-| Qwen3.6-35B-A3B       | `Qwen3.6-35B-A3B-NVFP4`                                                       | [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt)                 |
-| Hy4-flash             | `Hy4-flash-NVFP4`                                                             | [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt)                       |
-| Inkling 2 Mini        | `Inkling-2-Mini-NVFP4-MX8`                                                    | [Hugging Face](https://huggingface.co/FahadAlAlawi/Inkling-2-Mini-Basalt-RTX40)      |
-| ERNIE-5.5-Flash       | `ERNIE-5.5-Flash-Preview-MXFP4`                                               | [Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt) |
-| Gemma 4               | `Gemma-4-26B-A4B-it-NVFP4-F8`, `Gemma-4-31B-it-NVFP4-F8`, `Gemma-4-12B-it-F8` | [Hugging Face](https://huggingface.co/FahadAlAlawi/Gemma-4-Basalt-RTX40)             |
-| GLM-5.3-Flash         | `GLM5.3-Flash-UD-IQ1_S`, `GLM5.3-Flash-UD-IQ2_XXS`                            | Converted from Unsloth GGUFs                                                         |
-| Mistral 5 Nano        | `Mistral-5-Nano-Preview-MXFP4`                                                | [Hugging Face](https://huggingface.co/FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40)                  |
+| Model | Context | Input | Available pack(s) | Source |
+|:------|:--------|:------|:------------------|:-------|
+| [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md) | 262K | text, image, video | `Qwen3.8-FN-NVFP4-DQ6_K`, `Qwen3.8-FN-UD-IQ3_XXS` | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt), [RTX40 build](https://huggingface.co/FahadAlAlawi/Qwen3.8-Flash-Next-Basalt-RTX40) |
+| [DeepSeek-V4.1-Flash](docs/models/deepseek41.md) | 1M | text, image | `DeepSeek-V4.1-Flash-1214-UD-IQ1_M`, `DeepSeek-V4.1-Flash-1214-01` + `-02` | [Hugging Face](https://huggingface.co/FahadAlAlawi/DeepSeek-V4.1-Flash-1214-Basalt-RTX40) |
+| [Qwen3.8-27B](docs/models/qwen38-27b.md) | 262K | text, image, video | `Qwen3.8-27B-QUASAR-NVFP4` | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt) |
+| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | text, image, video | `Qwen4-35B-A3B-NVFP4`, `Qwen4-35B-A3B-MXFP8` | [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt), [RTX40 build](https://huggingface.co/FahadAlAlawi/Qwen4-35B-A3B-Basalt-RTX40) |
+| [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md) | 262K | text, image, video | `Qwen3.6-35B-A3B-NVFP4` | [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) |
+| [Hy4-flash](docs/models/hy4-flash.md) | 1M | text, image | `Hy4-flash-NVFP4` | [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt) |
+| [Inkling 2 Mini](docs/models/inkling2.md) | 1M | text, image | `Inkling-2-Mini-NVFP4-MX8` | [Hugging Face](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt), [RTX40 build](https://huggingface.co/FahadAlAlawi/Inkling-2-Mini-Basalt-RTX40) |
+| [ERNIE-5.5-Flash](docs/models/ernie55.md) | 1M | text | `ERNIE-5.5-Flash-Preview-MXFP4` | [Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt) |
+| [Gemma 4](docs/models/gemma4.md) | 262K | text, image | `Gemma-4-26B-A4B-it-NVFP4-F8`, `Gemma-4-31B-it-NVFP4-F8`, `Gemma-4-12B-it-F8` | [Hugging Face](https://huggingface.co/jesdga/Gemma-4-Basalt), [RTX40 build](https://huggingface.co/FahadAlAlawi/Gemma-4-Basalt-RTX40) |
+| [GLM-5.3-Flash](docs/models/glm-5-3-flash.md) | the pack's own | text | `GLM5.3-Flash-UD-IQ1_S`, `GLM5.3-Flash-UD-IQ2_XXS` | Converted from Unsloth GGUFs |
+| [Mistral 5 Nano](docs/models/mistral5.md) | 1M | text, image | `Mistral-5-Nano-Preview-MXFP4` | [Hugging Face](https://huggingface.co/FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40) |
+| [Muse Glimmer 1.5](docs/models/museglimmer.md) | 1M | text, image, video | `Muse-Glimmer-1.5-30B-NVFP4`, `Muse-Glimmer-1.5-30B-STQ-*`, `Muse-Glimmer-1.5-30B-IQ3_S*` | [Hugging Face](https://huggingface.co/FahadAlAlawi/Muse-Glimmer-1.5-Basalt-RTX40), [STQ packs](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt), [IQ3_S](https://huggingface.co/FahadAlAlawi/Muse-Glimmer-1.5-30B-IQ3_S-Basalt-RTX40), [IQ3_S uncensored](https://huggingface.co/FahadAlAlawi/Muse-Glimmer-1.5-30B-Uncensored-IQ3_S-Basalt-RTX40) |
+
+Qwen4-35B-A3B Unbound v1.4 (`Qwen4-35B-A3B-Unbound-NVFP4`, PLE Q8_0 packs): [Hugging Face](https://huggingface.co/FahadAlAlawi/Qwen4-35B-A3B-Unbound-Basalt-RTX40).
 
 ## Documentation
 
