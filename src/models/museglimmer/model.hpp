@@ -7,6 +7,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
@@ -15,6 +16,7 @@
 #include "models/museglimmer/split.hpp"
 #include "models/museglimmer/vision/encoder.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -26,6 +28,14 @@ constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 2048;
 constexpr int kNativeChunk = 512;
+
+/// A lone DFlash session can use a full batch of target rows to check a greedy lookup proposal.
+/// The neural block and the attention scratch keep their own widths.
+constexpr int kLookupRows = kBatchRows;
+inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool split) {
+    return req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows && !pack.has_stq && !split
+               ? kLookupRows : kRows;
+}
 /// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
 constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
@@ -62,6 +72,31 @@ struct LayerWeights {
     /// (the release gives up the same one) and down's
     const float *in_gate_up = nullptr, *in_down = nullptr;
 };
+
+/// A layer's eight GGUF matrices (attn_q, gate, k, v, output, ffn gate, up, down) at 256-byte offsets in one slab.
+struct NativeSlab {
+    uint64_t off[8] = {}, bytes = 0;
+};
+
+/// Dense GGML types the native path keeps as stored (the ones the MMQ prompt and native MMVQ kernels read).
+inline bool native_dense_type(int t) noexcept {
+    switch (t) {
+        case 6: case 7: case 8: case 10: case 11: case 12: case 13: case 14:
+        case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: case 29: case 42:
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline uint64_t native_row_bytes(int t, int64_t n) noexcept {
+    return (uint64_t) basalt::kernels::iq_row_bytes(t, n);
+}
+
+/// GGUF path: bytes of the native matrices outside the layer slabs (the head and the drafter's quantized weights).
+uint64_t native_other_bytes(const Pack& pack, bool draft);
+/// GGUF path: every layer's eight-matrix slab layout, from the pack's tensor types and byte sizes.
+std::vector<NativeSlab> native_slabs_for(const Pack& pack);
 
 inline StqDenseMat dense_of(const StqMat& m) { return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n}; }
 
@@ -107,7 +142,8 @@ public:
     /// Each layer's projection bytes on the card (the server's weight map).
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
     uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's weight bytes (the load log's figure)
-    int window_rows() const { return museglimmer::window_rows(sessions()); }
+    int verify_rows() const { return museglimmer::verify_rows(pack_, flags_, cut_.split()); }
+    int window_rows() const { return std::max(verify_rows(), museglimmer::window_rows(sessions())); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
     const CardCut& cut() const { return cut_; }
     int card_of(int l) const { return cut_.card_of(l); }
@@ -172,6 +208,12 @@ private:
     uint64_t spill_slab_ = 0;                ///< bytes of one layer's slab (also the staging copy's size)
     uint64_t spill_host_bytes_ = 0;          ///< NVFP4 bytes of the streamed layers
     uint8_t* native_layers_dev_ = nullptr;   ///< GGUF path: the resident layers' slabs in one device allocation
+    std::vector<NativeSlab> native_slabs_;   ///< GGUF path: each layer's slab layout from its tensor types and bytes
+    uint64_t native_slab_offset(int from, int to) const {
+        uint64_t n = 0;
+        for (int i = from; i < to; ++i) n += native_slabs_[(size_t) i].bytes;
+        return n;
+    }
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
     std::unique_ptr<DraftWeights> draft_;
@@ -214,7 +256,8 @@ constexpr uint64_t kSessionGraphs = 48ull << 20;
 constexpr uint64_t kSharedSlack = 256ull << 20;
 constexpr uint64_t kTightSharedSlack = 64ull << 20;
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
-uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq = false, uint64_t slack = kSharedSlack);
+uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq = false,
+                      int rows = kRows, uint64_t slack = kSharedSlack);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
@@ -225,15 +268,15 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
                 int l0 = 0, int l1 = -1);
 /// The device bytes the start's attach allocates for `sessions` slots beside the pool: the forward's scratch and the
 /// prompt path's buffers the first session makes, and every session's own buffers.
-uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter);
+uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows = kRows);
 /// A session's fixed region of the pool, mapped while it holds a conversation: its logits and the head's padded rows, then
 /// with the drafter (`drafter`) its rings (pool_draft_rings).
-uint64_t pool_fixed_bytes(const Geometry& g, bool drafter);
+uint64_t pool_fixed_bytes(const Geometry& g, bool drafter, int rows = kRows);
 /// The drafter's rings in a fixed region at `at` (its bytes past the logits): layer l's keys at [2 l], values at [2 l + 1].
-void pool_draft_rings(const Geometry& g, uint8_t* at, std::vector<uint16_t*>& dk, std::vector<uint16_t*>& dv);
+void pool_draft_rings(const Geometry& g, int rows, uint8_t* at, std::vector<uint16_t*>& dk, std::vector<uint16_t*>& dv);
 /// The KV floor (--kv-pool full|N, core::KvFloorShape) from the pack and the flags alone.
 /// Layers [l0, l1) only, and the fixed region only on the `main` card: a card of a split.
-core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, uint64_t gran,
+core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, int rows, uint64_t gran,
                                   int l0 = 0, int l1 = -1, bool main = true);
 /// [split] A later card's device bytes beside its layers and pool: its forward scratch (no head) and its prompt path's
 /// buffers (session.cpp).

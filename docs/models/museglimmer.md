@@ -42,7 +42,8 @@ bin/basalt serve Muse-Glimmer-1.5-30B-STQ-2.00bpw-Attn2.50.basalt --gpu 0 --kv i
 ### IQ3_S packs
 
 For text or vision on one GPU with one session, the [IQ3_S GGUF conversion](../model-file/museglimmer.md#iq3_s-gguf)
-also accepts a matching Q4_K DFlash 2 drafter and `--vision-from BASE.basalt`. The two layouts use different weights and arithmetic.
+also accepts a matching Q4_K DFlash 2 drafter and `--vision-from BASE.basalt`, and the same converter reads
+ISTA-DASLab's GSQ-RCO mixed-type GGUFs. The two layouts use different weights and arithmetic.
 
 Ready-made 16 GB packs are published on Hugging Face, each with a text-only and a text + vision file:
 
@@ -250,7 +251,11 @@ slots run, a slot's drafter reads its context from its first drafted round on.
 A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
 five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
 pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
-so greedy output is the target's token for token.
+so greedy output is the target's token for token. On one card with one slot and the NVFP4 pack, a greedy request at
+`--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass. These copies stay
+within the KV pages a regular 16-row block would need. When a whole series window matches and the series fills
+another window, the engine skips the intervening DFlash pass. The target checks every proposal. Sampling and
+grammars keep the regular window.
 
 ## Images and video
 
