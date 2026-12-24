@@ -266,8 +266,10 @@ int cache_size(Context& context) {
             pf.resident_budget = o.resident_budget;
             basalt::platform::HostMemory hm;
             pf.ram_known = basalt::platform::host_available_memory(hm);
-            pf.pinnable = hm.pinnable;
-            pf.ram_reserve = basalt::core::plan_reserve(basalt::platform::ram_reserve());
+            const uint64_t ram_res = basalt::platform::ram_reserve();
+            const uint64_t plan_res = basalt::core::plan_reserve(ram_res);
+            pf.pinnable = pf.ram_known ? basalt::platform::ram_usable(hm, ram_res, true) : 0;
+            pf.ram_reserve = plan_res > ram_res ? plan_res - ram_res : 0;
             if (o.prompt_cache > 0) {
                 uint64_t bytes = 0;
                 std::vector<uint64_t> parts;
@@ -454,6 +456,19 @@ int cache_size(Context& context) {
             o.expert_cache = (int) fit;
         }
     }
+    // An explicit partial cache on one card: some expert is always out of VRAM, so no window packs more than
+    // kVerifyHostMaxT rows and the verifier takes no more (explicit_partial_window_rows, the memory plan's rows too).
+    // Decided here, as the automatic rows are: what is already sized was sized at the whole windows' rows, never fewer.
+    if (!auto_cache && !multi_gpu && !tp_on && o.peer_device < 1 && !o.gpus.diag_same) {
+        const int rows =
+            explicit_partial_window_rows(o.serve, true, o.batch, o.spec, o.expert_cache, g.n_layers * g.n_expert);
+        if (rows > 0) {
+            basalt::log::info("basalt generate", "verify windows: %d rows (of %d): --expert-cache %d of %lld experts",
+                              rows, basalt::kernels::verify_window_rows(o.batch, o.spec), o.expert_cache,
+                              (long long) (g.n_layers * g.n_expert));
+            o.window_rows = rows;
+        }
+    }
     // A native pack's blobs differ per layer, so with a profile its slots are sized per pair: the same VRAM holds more
     // IQ3_XXS experts than slots of the largest blob would.
     std::vector<int64_t> sized_slots;
@@ -600,19 +615,17 @@ int cache_size(Context& context) {
                              "the expert cache's last %lld slots until a request needs them",
                      (long long) kv_floor, (double) kv_unbacked / 1073741824.0, (long long) kv_tail_slots);
     if (o.expert_cache > 0) {
-        basalt::log::info("basalt generate", "expert cache %lld slots, %.2f GiB of VRAM; policy is",
-                     (long long) xcache.slots(), xcache.gib());
+        const char* policy = profile.empty()
+            ? "compulsory-miss (fills with whatever the run routes first)."
+            : "PROFILE, ranked by routing frequency, no eviction.";
+        basalt::log::info("basalt generate", "expert cache %lld slots, %.2f GiB of VRAM; policy is %s",
+                     (long long) xcache.slots(), xcache.gib(), policy);
         xcache.set_per_layer_admission(false);
         // A GPU expert and the CPU's compute the same quantized expert with different float order, so a near-tie can
         // flip against a cache-off run; neither output is more correct than the other.  (native_expert_parity,
         // expert_parity and the grouped kernels' tests check the kernels themselves.)
-        basalt::log::info("basalt generate", "the GPU computes the experts in the cache; it rounds differently from the CPU,\n"
-                     "                 so a reply can differ slightly from a run without the cache (same quality).");
-        if (profile.empty()) {
-            basalt::log::raw("                 compulsory-miss (fills with whatever the run routes first).\n");
-        } else {
-            basalt::log::raw("                 PROFILE, ranked by routing frequency, no eviction.\n");
-        }
+        basalt::log::info("basalt generate", "the GPU computes the experts in the cache; it rounds differently from the CPU, "
+                     "so a reply can differ slightly from a run without the cache (same quality).");
     }
 
     context.peer_prompt_bytes = peer_prompt_bytes;

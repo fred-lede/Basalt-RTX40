@@ -34,7 +34,6 @@ from serve.handler_pages import CONTROL_BODY_MAX, page_routes
 from serve.handler_raw import RawRoutes
 from serve.api.openapi import docs_page, spec as openapi_spec
 
-
 # Routes that answer only a POST. A GET on one is a client that probed the address (a connectivity check from an
 # editor or an HTTP tool) rather than a path that does not exist, so it is told the method, not "not found" (#1220).
 POST_ONLY_PATHS = frozenset({
@@ -238,7 +237,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             why = "remote-only" if shared.image_sources.remote_only else remote_reason(self.client_address, self.headers)
             return replace(shared.image_sources, local=not why, why=why, peer=peer_of(self.client_address))
 
-        def _take_turn(self, stream: bool = False, *, messages=None, prompt: str = "") -> None:
+        def _take_turn(self, stream: bool = False, *, messages=None, prompt: str = "", forced: bool = False) -> None:
             """Wait for this request's model to be loaded and its turn to come, which may take a swap. A stream gets
             its headers and keep-alives while it waits; a client that leaves gives its place up (ClientGone)."""
             live = self.live
@@ -258,7 +257,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                             break
                     prefix = "".join(chunks)
             self.turn = router.join(self.svc, generation=live is not None, session=live.session if live else None,
-                                    prefix=prefix)
+                                    prefix=prefix, forced=forced)
             if not router.wait(self.turn, 0):
                 cancel, beat = self._client_cancel(), time.monotonic()
                 while not router.wait(self.turn, router.poll_s(self.turn, TURN_POLL_S)):
@@ -436,9 +435,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.wfile.write(body)
                 return
             if path == "/openapi.json":                          # the API's own document; inert without a client, like the page
-                shown = router.shown() if router.services else None
-                version = (getattr(shown.engine, "info", {}) or {}).get("version") if shown else None
-                return self._json(200, openapi_spec(str(version) if version else None))
+                build = router.build()
+                return self._json(200, openapi_spec(build["version"] if build else None))
             if path in ("/docs", "/redoc"):
                 return self._html(docs_page(path).encode())
             if path in ("", "/api-monitor"):                # one shell serves both views; it is inert without the data, so it needs no key
@@ -562,7 +560,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if self._authorized():
                     status = router.shown().v1_status() if router.services else {"service": "basalt"}
                     startup = {"startup": router.registry.status()} if router.registry is not None else {}
-                    self._json(200, {**status, "models": router.models(), "swap": router.swap_status(), **startup,
+                    build = router.build()
+                    self._json(200, {**status, "engine": build["version"] if build else None, "models": router.models(), "swap": router.swap_status(), **startup,
                                      **router.extra_fields()})
             elif path in POST_ONLY_PATHS:
                 self._json(405, {"error": {"type": "invalid_request_error",
@@ -698,7 +697,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         finally:
                             target.fifo.release()
                         result = "loaded"
-                    self._json(200, {"status": result, **target.v1_status()})
+                    build = router.build()
+                    self._json(200, {"status": result, **target.v1_status(), "engine": build["version"] if build else None})
                     return
                 if path == "/api/pricing":
                     shown = router.shown()
@@ -781,9 +781,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     return
                 requested = req.get("model")
                 # llama.cpp's tokenizer and template routes name no model: the shown one's tokenizer, as /props describes it
-                raw_model_optional = requested is None and path in (
-                    "/tokenize", "/detokenize", "/apply-template", "/v1/completions", "/api/v1/generate",
-                    "/api/extra/generate/stream", "/api/extra/tokencount")
+                raw_model_optional = requested is None and path in ("/tokenize", "/detokenize", "/apply-template",
+                    "/v1/completions", "/api/v1/generate", "/api/extra/generate/stream", "/api/extra/tokencount")
                 router.await_model(requested)                # a model still being registered is waited for, bounded
                 self.svc = router.shown() if raw_model_optional else router.service_for(requested)
                 if self.svc is None and not router.multi and isinstance(requested, str) and requested.strip():
@@ -794,6 +793,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if self.svc is None:
                     self._unknown_model(path, requested)
                     return
+                self.svc.ablation_optin(req, requested)
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     self.svc.monitor.begin(path, req)
                 self.svc.request_ctx.path = path
@@ -932,10 +932,44 @@ class Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None) -> ThreadingHTTPServer:
+def listen_socket(fd: int) -> socket.socket:
+    """The listening TCP socket already open on descriptor `fd` (--listen-fd), as systemd socket activation passes
+    one. ValueError when the descriptor holds something else."""
+    if fd < 0:
+        raise ValueError(f"--listen-fd {fd}: not a socket")
+    try:
+        sock = socket.socket(fileno=fd)
+    except OSError as e:
+        raise ValueError(f"--listen-fd {fd}: not a socket ({e.strerror or e})") from None
+    why = ""
+    try:
+        listening = (sock.family in (socket.AF_INET, socket.AF_INET6) and sock.type == socket.SOCK_STREAM
+                     and sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+    except OSError as e:                # a state that can't be read is refused, never assumed
+        listening, why = False, f" ({e.strerror or e})"
+    if not listening:
+        sock.detach()
+        raise ValueError(f"--listen-fd {fd}: not a listening TCP socket{why}")
+    sock.set_inheritable(False)     # systemd passes it inheritable; no process the server starts may hold the API's socket
+    return sock
+
+
+def _server(address, handler, sock: socket.socket | None) -> Server:
+    """A Server bound to `address`, or on `sock` when one is given (bound and listening already)."""
+    if sock is None:
+        return Server(address, handler)
+    httpd = Server(address, handler, bind_and_activate=False)
+    httpd.socket.close()
+    httpd.socket, httpd.server_address = sock, sock.getsockname()
+    return httpd
+
+
+def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None,
+          sock: socket.socket | None = None) -> ThreadingHTTPServer:
     """The listening server. With `web_port` apart from `port`, two listeners: the page and its data on
     `web_host`/`web_port`, the client APIs on `host`/`port`; the API-side server is returned, its `.web` holding the
-    page-side one, and both end with it. Without `web_port`: one socket."""
+    page-side one, and both end with it. Without `web_port`: one socket. `sock` (--listen-fd), when given, is the
+    API-side socket in place of binding `host`:`port`."""
     router = target if isinstance(target, Router) else Router([target])
     shared = router.shared
     split = web_port is not None
@@ -946,12 +980,12 @@ def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0
     if router.services:                                 # with models still to register, they start it
         router.start_telemetry()
     if not split:
-        httpd = Server((host, port), make_handler(router))
+        httpd = _server((host, port), make_handler(router), sock)
         httpd.ui_state = UIState(router)
     else:
         # the API on an address of its own is named to the page; on any address or the page's, the page uses its own host
         api_host = None if host in ("0.0.0.0", "", "::") or host == web_host else url_host(host)
-        httpd = Server((host, port), make_handler(router, surface="api", web_port=web_port))
+        httpd = _server((host, port), make_handler(router, surface="api", web_port=web_port), sock)
         try:
             web = Server((web_host, web_port), make_handler(router, surface="web",
                                                             api_script=api_origin_script(api_host, port)))

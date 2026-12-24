@@ -89,7 +89,16 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.workspace = m.session_bytes();
     if (req.draft && !m.pack_.dspark.empty()) {
         uint64_t dsp = 0;
-        if (dspark_weight_bytes(m.pack_, req.draft_experts, req.profile_dir, dsp, err)) c.weights += dsp;
+        if (dspark_weight_bytes(m.pack_, req.draft_experts, req.profile_dir, dsp, err)) {
+            // the start leaves a default drafter off on one card when it does not fit beside the least prompt floor;
+            // the dry run mirrors that (an explicit --spec N keeps it and lets the plan report the refusal)
+            bool fit = true;
+            if (!req.spec_given && req.gpus.mode == program::GpuMode::One) {
+                const uint64_t keep = c.reserve + prefillp::start_keep_bytes(m.prompt_dims()) + (256ull << 20);
+                fit = free_w >= dsp + keep;
+            }
+            if (fit) c.weights += dsp;
+        }
     }
     // ExpertTier::open on what is left, with the tier's spec and reserve
     const core::ExpertTierSpec spec = m.tier_spec(0);
@@ -99,7 +108,7 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // leave above the reserve and a long chunk's prompt workspaces) and what the tier's least placement leaves
     if (p.why.empty()) {
         const uint64_t free_now = c.free > c.weights ? c.free - c.weights : 0;
-        const uint64_t keep = c.reserve + prefillp::chunk_bytes(m.prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
+        const uint64_t keep = c.reserve + prefillp::start_keep_bytes(m.prompt_dims());
         std::vector<model::KvFloorLaid> laid;
         const uint64_t slots = (uint64_t) (std::max(req.sessions, 1) - 1) * m.slot_buffer_bytes(0);   // out of the budget, as the start takes them
         const auto shape = m.kv_floor_shape(0);
@@ -122,8 +131,15 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.vram_floor = c.reserve;
     t.cap = req.expert_cache > 0 ? req.expert_cache / g.n_layers : -1;
     platform::HostMemory hm;
-    t.host_available = platform::host_available_memory(hm) ? hm.pinnable : ask.host_available;
-    t.host_total = std::min(platform::total_physical_memory(), hm.cgroup_limit);
+    if (platform::host_available_memory(hm)) {
+        t.host_available = hm.shared_room(true);
+        t.cgroup_available = hm.cgroup_available;
+        t.cgroup_limit = hm.cgroup_limit;
+    } else {
+        t.host_available = ask.host_available;
+    }
+    const uint64_t phys = platform::total_physical_memory();
+    t.host_total = hm.capacity(phys).shared_room(true);
     t.host_buffers = p.host.ple;
     t.ram_reserve = platform::ram_reserve();
     model::TierPeers peers;   // gpu-mode peer: the second cards' blocks, each card holding the peer kernels' buffers first

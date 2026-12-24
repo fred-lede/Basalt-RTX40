@@ -49,6 +49,12 @@ struct StreamRead {
 void stream_step(float* streams, const float* update, const float* update2, const float* write, const float* retain,
                  float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream);
 
+/// Apply the rank-r abliteration edit to each row of y in place. `basis` is [rank][width],
+/// `strengths` is [rank], and `enabled` is a device int32 flag. The kernel returns without
+/// touching y when the flag is zero. Width is normally the Mistral 5 residual width (3072).
+void ablate_apply(float* y, int rows, int width, const float* basis, const float* strengths, int rank,
+                  const int32_t* enabled, void* stream);
+
 // ---- glue -------------------------------------------------------------------------------------------------------------
 
 /// y = relu(cap tanh(x / cap))^2 over n values (the squared ReLU of the dense MLP and the shared expert).
@@ -61,6 +67,9 @@ void draft_pick(const float* logits, int rows, int n_rows, const int32_t* map, i
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
+/// Split the prompt router input in one pass. The first n values are hi = bf16(x),
+/// the next n are bf16(x - hi) for the correction product.
+void bf16_split(const float* x, uint16_t* out, int64_t n, void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
 /// products of FP32 rows on the BF16 tensor cores at near-FP32 precision.
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);
@@ -122,6 +131,11 @@ void peer_take(const PeerChain& c, void* stream);
 /// Peer card: `bytes` of `out` (the grouped kernels' rows by pair) to `rows` on the main card (device `to`) through the copy
 /// engines (a kernel storing across the link is several times slower), then the main card's flag. `from`: this card.
 void peer_return(const PeerChain& c, const float* out, float* rows, size_t bytes, int to, int from, void* stream);
+
+/// Gather prompt rows into FP16, or apply the capped squared ReLU when tok is null.
+void expert_half(const float* x, const int32_t* tok, uint16_t* out, int rows, int width, float cap, void* stream);
+void expert_scatter(const float* x, const int32_t* dst, float* out, int rows, int width, void* stream);
+void local_expert_ids(const int32_t* ids, const unsigned long long* tab, int32_t* local, int count, void* st);
 
 /// `rows` at most kBatchCap, rows * k at most 16 * kBatchCap. When a pair's expert is off the card (tab[e] == 0): advances `seq` (device), publishes the choices to ids_m and the
 /// experts' inputs x[r] of the rows with such a pair to x_m (width floats each, mapped), then the ticket and the ring.

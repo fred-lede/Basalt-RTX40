@@ -62,7 +62,8 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(batch_spec_identity_test PROPERTIES TIMEOUT 1500)
 endif()
 
-# Qwen4 or Flash-Next: a request's bias follows its own rows in solo and shared windows.
+# per-slot logit_bias in solo and shared windows (configure with -DBASALT_SLOT_BIAS_MODEL=/path/to/model.basalt
+# and optional -DBASALT_SLOT_BIAS_ARGS=...)
 if(BASALT_SLOT_BIAS_MODEL AND Python3_Interpreter_FOUND)
   basalt_gpu_test(NAME slot_logit_bias_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/slot_logit_bias_test.py
@@ -140,6 +141,15 @@ target_include_directories(route_tail_skip_parity PRIVATE ${_gpu_include_directo
 target_link_libraries(route_tail_skip_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME route_tail_skip_parity COMMAND route_tail_skip_parity)
 set_tests_properties(route_tail_skip_parity PROPERTIES SKIP_RETURN_CODE 77)
+
+if(TARGET mistral5_kernels)
+  add_executable(mistral5_exl3_gateless_gpu_parity tests/kernels/mistral5_exl3_gateless_gpu_parity.cu)
+  target_include_directories(mistral5_exl3_gateless_gpu_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(mistral5_exl3_gateless_gpu_parity PRIVATE mistral5_kernels kernels kernels_cpu ${_gpu_runtime_target})
+  basalt_gpu_test(NAME mistral5_exl3_gateless_gpu_parity COMMAND mistral5_exl3_gateless_gpu_parity)
+  set_tests_properties(mistral5_exl3_gateless_gpu_parity PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+endif()
+
 if(BASALT_BUILD_BENCH)
   add_executable(dense_window_bench tests/kernels/dense_window_bench.cpp)
   target_link_libraries(dense_window_bench PRIVATE kernels mmq ${_gpu_runtime_target})
@@ -855,6 +865,11 @@ target_link_libraries(mtp_rows_parity PRIVATE model_qwen4exp_kernels ${_gpu_runt
 basalt_gpu_test(NAME mtp_rows_parity COMMAND mtp_rows_parity)
 set_tests_properties(mtp_rows_parity PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+add_executable(exl3_dense_parity tests/kernels/exl3_dense_parity.cu)
+target_include_directories(exl3_dense_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda)
+target_link_libraries(exl3_dense_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME exl3_dense_parity COMMAND exl3_dense_parity)
+set_tests_properties(exl3_dense_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 # Mistral 5 Nano's routed experts at decode, L2-cold: the time a layer and the outputs' hash (synthetic, GPU, no model)
 add_executable(m5_expert_bench tests/kernels/m5_expert_bench.cu)
 target_include_directories(m5_expert_bench PRIVATE ${_gpu_include_directories})

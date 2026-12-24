@@ -14,12 +14,12 @@
 // does not wait for the workers to park again, and the next batch does not wait for them either, because every claim
 // carries its batch: `head` is one 64-bit word `epoch | njobs | index`, a claim is a CAS that only succeeds for the
 // epoch the worker woke for, and a late worker's claim simply fails.  A worker still in the drain loop of a finished
-// batch, or one that wakes late from a sleep, touches nothing of the batch until a claim succeeds, and a claim that
-// succeeds belongs to the current batch, whose description the host cannot change until that job's `done` has
-// landed.  So a batch ends with its last job, not with its slowest worker's return to the park: a worker the OS
-// has descheduled between two claims holds up nobody.
+// batch, or one that wakes late from a sleep, reads the atomic mode to choose a queue. It reads job data only after a
+// successful claim. The host keeps the batch description intact until each claimed job signals `done`. A batch ends
+// with its last job, so a worker descheduled between claims holds up nobody.
 #pragma once
 
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/platform/cpu.hpp"
@@ -296,7 +296,7 @@ private:
     bool idle_live_ = false;
     alignas(64) std::atomic<bool> idle_halt_{false};
     int njobs_ = 0;
-    int mode_ = 0;   // 7 idle work, 8 the native batch
+    std::atomic<int> mode_{0};   // 7 idle work, 8 native, 9 grouped native
     ExpertJobMulti* mjobs_ = nullptr;
     struct SplitBufMulti {
         alignas(64) float ff[MAXT][kNativeMaxFF];
@@ -348,7 +348,13 @@ private:
     double pend_gu_share_ = 0;
     std::chrono::steady_clock::time_point pend_t0_{};
     std::vector<SplitBufMulti> split_multi_;
-    struct Exl3PoolBuf;
+    struct Exl3PoolBuf {
+        Exl3Act g_act[MAXT];
+        Exl3Act u_act[MAXT];
+        Exl3Act d_act[MAXT];
+        std::atomic<uint8_t> g_state[MAXT];   // 0 = idle, 1 = prepping, 2 = ready
+        std::atomic<uint8_t> u_state[MAXT];
+    };
     std::vector<std::unique_ptr<Exl3PoolBuf>> exl3_buf_;   ///< lazy once-per-expert prepped Exl3Act cache (empty for non-EXL3/STQ)
     PoolAffinity affinity_ = PoolAffinity::All;
     CpuTopology topo_;

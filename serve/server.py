@@ -34,7 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
 from serve import ROOT, service  # noqa: E402
 from serve.config import (build_parser, check_engine_flags,  # noqa: E402
-                          engine_flags_of, grammar_words, model_line, model_settings, more_samplers_on, settings_view,
+                          engine_build_of, engine_flags_of, grammar_words, model_line, model_settings, more_samplers_on, settings_view,
                           sampling_defaults_from_config, sampling_items, shared_line, slots_text,
                           start_items, with_spec)
 from serve.engine import process as engine_process  # noqa: E402
@@ -48,7 +48,7 @@ from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.engine.vision import (EngineVision, Vision, check_gpu, child_env, engine_args, flag_refused, gpu_card_name,  # noqa: E402
                                  VIDEO_MAX_TOKENS, gpu_text, gpus_in_play, model_plan, vision_card, vision_env, vision_item)
 from serve.models import dialect_for  # noqa: E402
-from serve.handler import Server, serve  # noqa: E402
+from serve.handler import Server, listen_socket, serve  # noqa: E402
 from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file, api_key_of,  # noqa: E402
                             exposed_without_key, lan_addresses, origins_of, url_host)
 from serve.router import Router  # noqa: E402
@@ -434,9 +434,9 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         files = {n: (tdir / n).read_bytes() for n in modelfile.TOKENIZER_SECTIONS if (tdir / n).exists()}
     if not a.mock_engine:
         missing = [n for n in TOKENIZER_NEEDED if n not in files]
-        if missing:                                     # the tokenizer is built at the first request: a pack without
+        if missing:                                     # check the pack before deferring tokenizer construction
             raise ModelError(f"tokenizer missing: {', '.join(missing)}" if cfg.get("tokenizer") is not None
-                             else f"tokenizer missing: {a.tokenizer}/vocab.json")   # one fails here instead
+                             else f"tokenizer missing: {a.tokenizer}/vocab.json")
         try:
             import tokenizer  # noqa: F401  # the same goes for a package the tokenizer imports
         except ModuleNotFoundError as e:
@@ -663,9 +663,12 @@ def main() -> int:
     a = settings[0][0]                                  # the options every model shares read the same in each
     multi = len(settings) > 1
     service.DEBUG, engine_process.REQUEST_LINES = a.debug, a.request_lines
+    color_mode = a.log_colors or os.environ.get("BASALT_LOG_COLORS") or "auto"
+    if color_mode not in ("auto", "on", "off"):
+        fail(f"BASALT_LOG_COLORS: expected auto, on, or off, got {color_mode!r}")
     logs = LogBuffer()                                  # this process's and the engine's output
-    sys.stdout, sys.stderr = (TeeStream(ColorStream.wrap(sys.stdout), logs, "srv"),
-                              TeeStream(ColorStream.wrap(sys.stderr), logs, "srv"))
+    sys.stdout, sys.stderr = (TeeStream(ColorStream.wrap(sys.stdout, mode=color_mode), logs, "srv"),
+                              TeeStream(ColorStream.wrap(sys.stderr, mode=color_mode), logs, "srv"))
     print(tagged("legend", LEGEND), flush=True)          # first line, so the key precedes every value
     problems = model_file_problems(settings)
     for line in problems:
@@ -691,6 +694,7 @@ def main() -> int:
     shared = Shared(logs)
     shared.image_sources = image_sources
     shared.settings_view = settings_view(a.config, sys.argv[1:])
+    shared.build = engine_build_of(engine_bin) if engine_bin else None   # the console shows it before any model loads
     used_argv = settings[0][1]
     if any(x == "--api-key" and i + 1 < len(used_argv) and not used_argv[i + 1].strip() or x.strip() == "--api-key="
            for i, x in enumerate(used_argv)):
@@ -721,8 +725,19 @@ def main() -> int:
         shared.allowed_hosts = allowed_hosts_of(a.allowed_host)
     except (ValueError, SystemExit) as e:
         fail(str(e).removeprefix("[server] error: "))
-    try:                                                # fail fast if the port is taken
-        check_listener(a.host, a.port, "--port")
+    listen = None
+    try:
+        if a.listen_fd is not None:                     # a socket passed in: its address replaces --host and --port
+            listen = listen_socket(a.listen_fd)
+            host, port = listen.getsockname()[:2]
+            ignored = [f"--{k} {v}" for k, v, got in (("host", a.host, host), ("port", a.port, port))
+                       if v != ap.get_default(k) and v != got]
+            if ignored:
+                print(tagged("warning", f"{' and '.join(ignored)} not used: --listen-fd {a.listen_fd} is on "
+                                        f"{url_host(host)}:{port}"), flush=True)
+            a.host, a.port = host, port
+        else:                                           # fail fast if the port is taken
+            check_listener(a.host, a.port, "--port")
         web_host = check_web_listener(a)
     except OSError:
         fail(f"port {a.port} is in use (--port N)")
@@ -747,7 +762,7 @@ def main() -> int:
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
                     queue_timeout=a.queue_timeout, pool_spread=a.pool_spread)
     stop_request = threading.Event()       # POST /shutdown: the loop below takes Ctrl+C's exit path
-    httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port)
+    httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port, sock=listen)
     httpd.stop_request = stop_request
     if getattr(httpd, "web", None) is not None:       # split ports: the page's own listener answers /shutdown too
         httpd.web.stop_request = stop_request
@@ -755,7 +770,7 @@ def main() -> int:
     here, page = url_host(a.host), f"http://{url_host(page_host)}:{page_port}/"
     # the one place the addresses and the APIs are printed: the server listens before the models are checked
     print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats {page}"
-                 + (" api-key=on" if shared.api_key else "")), flush=True)
+                 + (" api-key=on" if shared.api_key else "") + (f" listen-fd={a.listen_fd}" if listen else "")), flush=True)
     # reachable from other devices: print the addresses
     listeners = [(a.host, a.port, "/v1")] + ([(web_host, a.web_port, "/")] if split else [])
     for host, port, path in [x for x in listeners if x[0] not in LOOPBACK_NAMES]:
@@ -887,13 +902,14 @@ def main() -> int:
         if a.mock_engine:
             for s in services:
                 s.on_loaded()
+        # A fast engine can finish while the registration thread prepares the tokenizer.
+        if a.open:
+            open_when_ready(router.front, page, now=bool(a.mock_engine or a.lazy))
         if not a.mock_engine and not a.lazy and first is not None:
             if multi or first in router.pools:
                 router.preload(first)                   # the first entry; a failed load leaves the others servable
             else:
                 first.start_load()                      # the page and the API are up; requests wait for the load
-        if a.open:
-            open_when_ready(router.front, page, now=bool(a.mock_engine or a.lazy))
 
     def refuse(index: int, why: str) -> None:
         name = registry.slots[index].name

@@ -19,8 +19,7 @@ and the `...` menu.
 - **The API key:** a server started with `api-key` shows a lock screen until the key is pasted; the console keeps it for the
   browser tab and sends it in the `Authorization` header, never in the address.
 
-The footer has the totals (below) and a heart that opens Support Basalt: the project's sponsorship links, and a community
-benchmark run as the way to help without money. It never opens by itself.
+The footer has the newest log line and the totals (below).
 
 ## The chat
 
@@ -91,7 +90,7 @@ idle server. A generation row reports decode tokens a second and, with a drafter
 verify pass; rates come from the server's `timings`, else from the wall clock, and the panel says so.
 
 It is one pass, a quick look at this machine. A number to publish comes from `basalt-bench`
-([community runs](community.md)). The result stays with the tab; Salty's `live_state` includes it.
+. The result stays with the tab; Salty's `live_state` includes it.
 
 ## Share card
 
@@ -120,6 +119,9 @@ The counts and prices are kept in a totals file beside the config (with several 
 a restart; with no config file and no `totals-file` they last until the server stops. Reset totals starts the count fresh and keeps the old file
 as `.prev.json`. The same prices can be set at start, where the command line wins over the saved ones, or changed with
 `POST /api/pricing`: the `cost-*` and `totals-*` [settings](configuration/index.md).
+
+If access to the totals file is denied, the server warns once and tries again after each completed request.
+The next successful save includes the counts accumulated while the file was unavailable.
 
 ## The Requests page
 

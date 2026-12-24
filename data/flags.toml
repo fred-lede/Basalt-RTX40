@@ -171,8 +171,11 @@ checkpoint-pool-mib.flag = {value = "N", type = "count", limit = "mib", default 
 checkpoint-pool-mib.help = "--serve: page-locked RAM every slot's checkpoints share, held from the start\n(default {default}); past it the least recently used checkpoint leaves"
 checkpoint-pool-mib.doc = {type = "MiB", default = "4096", text = "Page-locked RAM the checkpoints of every slot share, held from start (never more than the slots can hold). The pool is capped by the host RAM the load leaves; Flash-Next holds one conversation's checkpoints before its RAM copy, so the slots never take RAM from the experts. Past it the least recently used checkpoint leaves. An asked pool below two checkpoints stops the start; one that the RAM cap leaves below two is turned off with a warning, and the start goes on without a pool."}
 conversation-cache-mib.flag = {value = "N", type = "count", limit = "mib", default = 0, label = "ram-cache"}
-conversation-cache-mib.help = "--serve: RAM budget for parked conversations, held page-locked\nwhile they stay parked (default {default} = off)"
-conversation-cache-mib.doc = {type = "MiB", default = "0 (off)", text = "RAM budget for parked conversations, including the idle slots' own, held page-locked while they stay parked."}
+conversation-cache-mib.help = "--serve: RAM budget for parked conversations, including idle slots\n(default {default} = off)"
+conversation-cache-mib.doc = {type = "MiB", default = "0 (off)", text = "RAM budget for parked conversations, including those from idle slots."}
+conversation-cache-page-lock.flag = {value = "on|off", type = "choice", choices = ["on", "off"], default = "on", error = "--conversation-cache-page-lock: on or off"}
+conversation-cache-page-lock.help = "--serve: page-lock parked conversations while they stay\nparked (default {default}). Off keeps the RAM cache pageable"
+conversation-cache-page-lock.doc = {type = "`\"on\"` or `\"off\"`", default = "on", text = "Page-lock the parked conversation RAM tier. With `\"off\"` the tier still works and the OS can swap its pages out."}
 conversation-cache-prefault-mib.flag = {value = "N", type = "count", limit = "mib", default = 0}
 conversation-cache-prefault-mib.help = "--serve: background RAM buffer budget for parking (default {default})"
 conversation-cache-prefault-mib.doc = {type = "MiB", default = "0 (off)", text = "Optional background preparation of host buffers for Qwen4 conversation parking. The ready and in-flight buffers share the RAM cache budget when enabled."}
@@ -217,9 +220,9 @@ vram-segment-mib.help_in = "vram-elastic"
 vram-segment-mib.doc = {type = "MiB, at least 64", default = "512", text = "Flash-Next only. Segment size for `vram-elastic`."}
 max-running.flag = {value = "N", type = "int", min = 0, default = 0, except = ["ernie55", "glm5next"]}
 max-running.help = "--serve: the most requests that run at once (default 1; vLLM's max_num_seqs;\n1 is the same as leaving it out).\nThe slots come from the model's KV pool, made beside one conversation of the\nwhole --max-context, and the batch windows are sized for N: more costs more\nmemory at start. A model of one slot takes no slot flag"
-prompt-cache-every.flag = {value = "N", type = "i64", min = 0, default = 16384, models = ["qwen4exp"]}
-prompt-cache-every.help = "--serve: also checkpoint every N fresh prompt tokens (default {default}, 0 = off)"
-prompt-cache-every.doc = {type = "tokens", default = "16384 (`0` = off)", text = "Flash-Next only. Also checkpoint every N freshly read tokens (RAM only)."}
+prompt-cache-every.flag = {value = "N", type = "i64", min = 0, default = 0, models = ["qwen4exp"]}
+prompt-cache-every.help = "--serve: also checkpoint a long message every N tokens, its deepest\nfour (default {default}: off)"
+prompt-cache-every.doc = {type = "tokens", default = "`0` (off)", text = "Qwen4-exp packs (Flash-Next, Qwen4-35B-A3B). Also checkpoint a long message every N tokens, its deepest four (RAM only), so the same message with another ending is read from the checkpoint before the change. Needs the checkpoint pool (`--prompt-cache`) and an expert cache that holds every expert; a read across cards takes none. Off by default: a message read in parts cut at these checkpoints rounds differently from one read whole."}
 turn-token.flag = {value = "ID", type = "i64", default = -1}
 turn-token.help = "--serve: the token that opens a chat turn (default the pack's)"
 turn-token.doc = {type = "token id", default = "the pack's", text = "The token that opens a chat turn; checkpoints go at the last one."}
@@ -267,6 +270,12 @@ kv-pool.help = "a model with a KV pool backs every slot's cells from it, each sl
 mtp-max-t.flag = {value = "M", type = "int", min = 0, default = 0, models = ["qwen4exp"]}
 mtp-max-t.help = "cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)"
 mtp-max-t.doc = {type = "integer", default = "0 (= `spec`)", text = "Flash-Next only. Caps the MTP's own windows."}
+ablate.flag = {value = "FILE", type = "string", models = ["mistral5"]}
+ablate.help = "Residual edits from a safetensors sidecar (gateless EXL3 packs)"
+ablate.doc = {type = "file", default = "off", text = "Mistral 5 Nano. Apply FP32 orthonormal B and strength s pairs to residual writers, independent of expert format."}
+ablate-mode.flag = {value = "request|all", type = "choice", choices = ["request", "all"], error = "--ablate-mode: request or all, got '{value}'", models = ["mistral5"]}
+ablate-mode.help = "with --ablate: request (default with --serve, opt in with cvec=1) or all (default for generation)"
+ablate-mode.doc = {type = "`request`, `all`", default = "`request` with `--serve`, otherwise `all`", text = "With `--ablate`, request mode defaults to stock. Select the -ablit or -abliterated HTTP model or send ablate=true. All mode forces edits."}
 control-vector-scaled.flag = {value = "FILE:SCALE[,...]", type = "custom", models = ["qwen4exp"]}
 control-vector-scaled.help = "a control vector GGUF on the residual stream (llama.cpp's\nformat; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)"
 control-vector-scaled.doc = {type = "`FILE:SCALE[,...]`", default = "off", text = "Flash-Next only. Vectors with their scales."}
@@ -333,7 +342,7 @@ draft-log.flag = {value = "FILE", type = "string", models = ["qwen4exp", "deepse
 draft-log.help = "one line per decode window for draft-policy study"
 draft-log.doc = {binary = "serve", text = "One line per verify window (width, accepted, time), and a `K` line each time prompt lookup skips the drafter launch (match, proposals, window)."}
 reproducible.help = "decisions use fixed costs instead of measured times, so greedy requests replayed\none at a time repeat their text and expert placement (benchmarks)"
-reproducible.doc = {binary = "serve", text = "Decisions that otherwise follow measured times use fixed costs: the draft policy prices a window by its size's prior shape, batch rounds take their fixed rules, the adaptive tier takes each step at a fixed round (waiting for its copies), the prompt split keeps its first cut, and the expert split plans with the link rate the driver reports (generation and width, not probed) and the pool's prior cost. Greedy requests replayed one at a time from the same start then repeat their text and expert placement; concurrent requests repeat only when they are admitted at the same windows. The elastic KV plans its expert-cache cuts from the free VRAM after startup checkpoint reservation (rounded to 32 MiB). If that query fails, it uses live room; otherwise only live room more than 256 MiB below the plan overrides it. Both fallbacks warn. It changes which path computes an expert (GPU or CPU), not the arithmetic of either. `qwen4exp` packs (Flash-Next, Qwen4-MoE) have all of these; other models the draft policy and batch rounds. For benchmarks. Config: `\"reproducible\": true` under `engine`."}
+reproducible.doc = {binary = "serve", text = "Decisions that otherwise follow measured times use fixed costs: the draft policy prices a window by its size's prior shape, batch rounds take their fixed rules, the adaptive tier takes each step at a fixed round (waiting for its copies), the prompt split keeps its first cut, and the expert split plans with the link rate the driver reports (generation and width, not probed) and the pool's prior cost. Greedy requests replayed one at a time from the same start then repeat their text and expert placement; concurrent requests repeat only when they are admitted at the same windows. The elastic KV plans its expert-cache cuts from the free VRAM after startup checkpoint reservation (rounded to 32 MiB). If that query fails, it uses live room; otherwise only live room more than 256 MiB below the plan overrides it. Both fallbacks warn. It changes which path computes an expert (GPU or CPU), not the arithmetic of either. `qwen4exp` packs (Flash-Next, Qwen4-MoE) have all of these; other models the draft policy, and the batch rounds where the model measures them (DeepSeek V4.1, Mistral 5). For benchmarks; against `--diag-tier-frozen`: [placement](placement.md). Config: `\"reproducible\": true` under `engine`."}
 force-zero-doorbell.flag = {models = ["qwen4exp"]}
 force-zero-doorbell.help = "TEST: every decode window on the zero-doorbell graph; the routed\nexperts not in VRAM drop out, so the output is wrong (serve path)"
 force-zero-doorbell.doc = {binary = "serve", text = "Scheduling test on a card that cannot hold every expert. The output is wrong by design."}
@@ -389,13 +398,13 @@ peer-adapt-swaps.doc = {type = "integer", default = "`adapt-swaps`", text = "Qwe
 pool-workers.flag = {value = "N", type = "int", default = 0, label = "pool"}
 pool-workers.help = "CPU expert pool worker count.  Auto when not set: every physical core\nexcept the one the host loop spins on (on a hybrid CPU, with --pool-affinity\nauto: P-cores minus 1 plus the E-cores; p-cores: P-cores minus 1),\nlowered so the workers and the host thread fit a cgroup CPU quota\n(container CPU limit).  On a hybrid CPU with neither pool flag set,\nmost models' first decode windows measure that count against the one\nwith half the E-cores and keep the faster of the two (within 2%: the smaller); a count\nbetween them is not measured."
 pool-affinity.flag = {value = "MODE", type = "choice", choices = ["auto", "p-cores", "all"], default = "auto", error = "unknown --pool-affinity value '{value}' (expected auto, p-cores, or all)", area = "basalt generate"}
-pool-affinity.help = "Which cores size the worker pool (workers are not pinned): all (one\nworker per physical core), auto (hybrid CPUs: the P-cores minus the\nhost's, plus the E-cores) or p-cores (the P-cores minus the host's).\nAuto when not set."
+pool-affinity.help = "Cores counted for automatic pool sizing: all (physical cores),\nauto (default, P-cores and E-cores) or p-cores (P-cores only).\nEach count excludes one core for the host. On non-hybrid CPUs\nall modes count the same cores. If these span multiple L3 caches,\nthe pool may limit each worker to cores sharing one cache even\nwith an explicit --pool-workers count."
 mmap-experts.flag = {models = ["qwen4exp"]}
 mmap-experts.help = "opt OUT of the default resident RAM copy, back to a file mapping.\nThe A/B arm: the mmap's rate depends on the OS page cache holding\nthe experts, so cold and warm runs differ."
 mmap-experts.doc = {type = "switch", default = "off", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Use a file mapping instead of the RAM copy. The first rounds after a restart run slower while pages fault in, so drop them from benchmarks."}
 shared-expert-arena.flag = {value = "FILE", type = "string", models = ["qwen4exp"]}
-shared-expert-arena.help = "back the resident arena with one MAP_SHARED file.\nPut this file on /dev/shm, not ordinary SSD storage.\nA small header binds an existing backing file to the same model."
-shared-expert-arena.doc = {type = "file path", default = "off", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. One shared file for the resident arena across processes (put it on `/dev/shm`)."}
+shared-expert-arena.help = "back the resident arena with one MAP_SHARED file.\nPut this file on /dev/shm, not ordinary SSD storage.\nA small header binds an existing backing file to the same model.\nThe first engine fills it; one that finds it filled reads nothing."
+shared-expert-arena.doc = {type = "file path", default = "off", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. One shared file for the resident arena across processes (put it on `/dev/shm`). The first engine fills it. Later engines reuse it while the source file is unchanged. After replacing or modifying the pack, use a new arena file."}
 resident-cpu-experts.flag = {models = ["qwen4exp"]}
 resident-cpu-experts.help = "with mmap and a static profile, keep the experts the GPU cache does not\nhold resident in ordinary RAM (and the prompt path's lend region as far as\nRAM allows); adaptive swaps exchange them, so none is read from the file again."
 resident-cpu-experts.doc = {type = "switch", default = "off (implied by `resident-experts`)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. With `mmap-experts`: keep RAM-resident experts in ordinary RAM."}
@@ -429,10 +438,10 @@ diag-teacher.flag = {models = ["deepseek41", "hy4flash", "glm5next"]}
 diag-teacher.doc = {binary = "CLI", text = "DeepSeek with `--spec-oracle`: teacher-forces the file's tokens and counts differing picks."}
 diag-tensor-link.flag = {value = "host|p2p", type = "choice", choices = ["host", "p2p"], error = "--diag-tensor-link: host or p2p", models = ["qwen4exp"]}
 diag-tensor-link.doc = {binary = "CLI, serve", default = "p2p when the cards have peer access both ways, else host", text = "With `gpu-mode tensor`: the link the two cards' all-reduces and logit hand-off use. `p2p` writes into the other card's memory (and fails if CUDA reports no peer access); `host` goes through pinned host memory, which every pair of cards has. For comparing the two on one box."}
-diag-tier-frozen.doc = {binary = "CLI, serve", text = "Expert tier: no bus fetches and no promotions, so which experts run on the card never changes after load. A repeatability knob for reproducing or bisecting a run, not a way to fit more or go faster. One flag for every model."}
+diag-tier-frozen.doc = {binary = "CLI, serve", text = "Expert tier: no bus fetches of missed experts and no promotions, so the tier's placement is not moved by those two paths after load (the start, SSD reads, prompt staging and, on some models, KV growth are separate). A repeatability knob for reproducing or bisecting a run, not a way to fit more or go faster. DeepSeek, ERNIE-5.5, Gemma 4, GLM-5.3-Flash, Hy4-flash and Mistral 5 read it; Flash-Next and Qwen4-35B-A3B do not (`--adapt-swaps 0` stops their swaps). Against `--reproducible`: [placement](placement.md)."}
 diag-sleep-refuse.flag = {}
 diag-tier-ram.flag = {value = "N", type = "int", default = -1}
-diag-tier-ram.doc = {binary = "CLI, serve", default = "off", text = "Hold N experts per layer in the RAM tier, and at most N per layer in the VRAM tier, whatever fits. For reproducing and bisecting placements."}
+diag-tier-ram.doc = {binary = "CLI, serve", default = "off", text = "Hold N experts per layer in the RAM tier, and at most N per layer in the VRAM tier, whatever fits. For reproducing and bisecting placements. Read by the models that read `--diag-tier-frozen`."}
 diag-tier-vram.flag = {value = "N", type = "int", default = -1}
 diag-tier-vram.doc_in = "diag-tier-ram"
 diag-tree-verify.flag = {models = ["qwen35", "qwen35moe"]}
@@ -512,6 +521,9 @@ script.doc = {type = "string, repeatable", default = "a short greeting", text = 
 port.flag = {type = "int", default = 8080}
 port.help = "the TCP port to listen on (default 8080)"
 port.doc = {type = "integer", default = "`8080`", text = "TCP port."}
+listen-fd.flag = {value = "FD", type = "int"}
+listen-fd.help = "serve the client APIs on the listening TCP socket open on descriptor FD (Linux; systemd socket activation passes 3) instead of binding --host and --port. --web-port still binds its own port"
+listen-fd.doc = {type = "integer", default = "none", text = "Serve on the listening TCP socket open on this descriptor (systemd socket activation passes `3`) instead of binding `host` and `port`. Anything else stops the start. `web-port` still binds its own port. Linux only."}
 web-host.flag = {}
 web-host.help = "the address the page listens on, with --web-port (default 127.0.0.1: this PC only)"
 web-host.doc = {type = "address", default = "`127.0.0.1`", text = "The page's listen address. Needs `web-port`."}
@@ -569,6 +581,9 @@ debug.doc = {type = "switch", default = "off", text = "One log line per request,
 request-lines.flag = {action = "switch"}
 request-lines.help = "echo the engine's per-request summary on stdout, for a supervisor that only sees this output"
 request-lines.doc = {type = "switch", default = "off", text = "Echo the per-request summary on stdout."}
+log-colors.flag = {value = "MODE", choices = ["auto", "on", "off"], by_hand = true}
+log-colors.help = "console log colors: auto (terminal only), on (always), or off (never); overrides BASALT_LOG_COLORS (default auto)"
+log-colors.doc = {type = "auto, on, or off", default = "`auto`", text = "ANSI colors in the server console log: `auto` colors a terminal unless `TERM=dumb` or `NO_COLOR` is set, `on` always colors, and `off` turns colors off. Overrides `BASALT_LOG_COLORS`."}
 lazy.flag = {action = "switch"}
 lazy.help = "start the API unloaded; load on first request; a sidecar image encoder is dropped, --vision dynamic stays"
 lazy.doc = {type = "switch", default = "off", text = "Start unloaded; load on the first request. Drops a sidecar encoder."}
@@ -744,7 +759,7 @@ seed.help = "sampling seed (N >= 1) sent with every decode request, so the sampl
 seed.doc = {default = "", text = "Seed decode requests and the random part of prefill prompts. `-o json` records the explicit seed as a decimal string for these runs. It does not control quality or KLD checks."}
 community.flag = {section = "community"}
 community.help = "the fixed preset \"community-1\" for the public benchmark table: the three decode\nfixtures, a 16384-token prefill and a 65536-token prefill, once each, with int8 KV cache\nwhere the model takes it, else the KV format the model's adapter names for community rows, else its own default (the row records the model and the\nKV format used), and the engine's own defaults otherwise (no warm-up, no repetition, drafting at its\ndefault). The decode fixtures and each prefill run in their own fresh engine process, so\nevery number is cold. Prints the table, writes the row to its own file, runs/MODEL/ID.json, and prints it; the ID is a hash of the\nsetup (submitter, model, quant, GPUs, CPU, RAM, system), so a run of the same setup overwrites its file and keeps its notes. prefill_16k_tps and\nprefill_64k_tps = engine tokens/s of those requests; the row also records the CPU, the RAM read speed and, per GPU, the\nPCIe link (maximum generation and width) and the pinned host-to-device copy speed, measured before the engine starts; decode_tps = tokens / decode time\nsummed over conv, struct and prose (token-weighted); the per-fixture decode speeds, acceptance and draft length and the engine\narguments are recorded too. Needs NVML for the GPU names, VRAM and enforced power limits. Only\n--model, --submitter, --community-dir, --fixtures, --logs and --print-command may be given with it:\nany other option or engine flag would make rows incomparable and is refused"
-community.doc = {default = "", text = "The community preset and its row, which names the model ([community runs](../community.md))."}
+community.doc = {default = "", text = "The community preset and its row, which names the model."}
 submitter.flag = {value = "NAME", type = "string", section = "community"}
 submitter.help = "the name shown in the table, written into the row (required with --community)"
 submitter.doc_in = "community"

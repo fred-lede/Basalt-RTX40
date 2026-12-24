@@ -318,6 +318,7 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
 
 void native_fmt_gateless(NativeFmt& f, float cap) {
     f.relu2_cap = cap;
+    if (exl3_supported(f.gu_type)) f.tail = exl3_gateless_vec_bytes(f.n_embd, f.n_ff);
     f.up_off = 0;
     f.down_off = f.up_row * (size_t) f.n_ff;
     f.bytes = f.down_off + f.d_row * (size_t) f.n_embd + f.tail;
@@ -440,6 +441,11 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     if (f.swiglu_limit <= 0.f && !soft && !f.gelu && (iq512_supported(f.gu_type) || (!cpu512 && iq256_supported(f.gu_type)))) {
         if (avx512 && iq512_supported(f.gu_type)) {
             iq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+            return;
+        }
+        if (!avx512 && cpu_avx512_novbmi_ok() && iq512_novbmi_supported(f.gu_type) &&
+            f.tail == 0 && f.n_embd > 0 && f.n_embd % 256 == 0) {
+            iq512_novbmi_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
             return;
         }
         if (avx2 && iq256_supported(f.gu_type)) {

@@ -70,6 +70,10 @@ is the prompt read: a solo request reads a part of up to `--short-read` tokens t
 batched, and the two are different computations ([prefill](qwen38-flash-next.md#prefill)). The check therefore runs
 with `--short-read 0`.
 
+`--prompt-cache-every` adds stops inside a long message, and where a read is cut decides how it rounds. A read resumed at a stop
+gives the same rows as a fresh read with the same stops, not always the rows of one read whole; which stops a read gets depends on
+what was cached before it. Its measured cost: [Qwen4-35B-A3B](qwen4-35b-a3b.md#checkpoints-inside-a-message---prompt-cache-every).
+
 ## Wikitext KLD
 
 The KLD and PPL numbers in the model precision pages come from wikitext KLD: wikitext-2 against a llama.cpp KL-divergence base.
@@ -106,10 +110,6 @@ Every score is against the original model in BF16:
 | Inkling 2 Mini | the official release with its experts dequantized to BF16 (no BF16 checkpoint exists; the release ships NVFP4 and MXFP8 experts): a BF16 GGUF from `convert_hf_to_gguf --outtype bf16` (llama.cpp 29b52d398), through `llama-perplexity`, wikitext-2, 100 chunks of 512, `-b 8192 -ub 8192`; `inkling2-bf16-base.kld`. Not comparable with the other models' true-BF16 bases | 7.0714 |
 | GLM-5.3-Flash | unsloth's BF16 GGUF (14 shards, 597.6 GiB) through `llama-perplexity`, wikitext-2, 100 chunks of 512, `-c 512 -b 2048 -ub 2048 -ngl 2 --n-cpu-moe 99`: the 597.6 GiB of weights fit neither the 16 GB card nor the 128 GB of host RAM, so they page from NVMe at 3.2 tok/s and the run takes 4 h 31 m; `glm5-bf16-base.kld` ([yomgui1/GLM-5.3-Flash-Basalt](https://huggingface.co/yomgui1/GLM-5.3-Flash-Basalt)), sha256 `374d93d6e2719f2de50cfb0076d2c040f9039f1ad6fb0e029cf8bc073f98de48` | 3.2276 (3.2260 on the scored rows) |
 | ERNIE-5.5-Flash | Baidu publishes an official BF16 checkpoint (`baidu/ERNIE-5.5-Flash-Preview-BF16`, ~560 GB); a wikitext-2 100-chunk BF16 KLD base needs a machine that fits the checkpoint | none |
-
-The official Flash-Next packs are scored against the Flash-Next base on their
-[Hugging Face card](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt#quality). That gate is 100 chunks, T 3, int8 KV, resident
-experts and tiers pinned, on an RTX 5090 at 400 W with an RTX 5060 Ti at 180 W.
 
 The bases are published as the [basalt-kld-bases](https://huggingface.co/datasets/jesdga/basalt-kld-bases) dataset on Hugging Face,
 with checksums: pass one to `basalt-bench --kld --kld-base FILE` to score a build or a self-converted pack.

@@ -388,6 +388,7 @@ public:
     const std::vector<int32_t>& residency_table() const { return res_; }
     const std::vector<int32_t>& ram_table() const { return ram_idx_; }
     bool tier_failed() const { return tier_failed_; }
+    bool reads_open() const { return reads_.is_open(); }
     bool peer_compact() const { return peer_compact_; }
     /// The first second card's share of a prompt chunk's experts; null without a second card.
     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
@@ -408,6 +409,11 @@ public:
     /// split's two cards run one CPU worker budget).
     const std::shared_ptr<kernels::cpu::ExpertPool>& pool_shared() const { return pool_; }
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
+    const kernels::cpu::NativeFmt& fmt(int layer, int expert) const {
+        if (!has_per_expert(layer)) return fmt(layer);
+        const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+        return i < fmt_at_.size() ? fmt_at_[i] : fmt(layer);
+    }
 
     /// The VRAM slots open now, every layer's.
     int64_t slots() const { return live_base() + (int64_t) n_layers_ * ext_per_layer_; }

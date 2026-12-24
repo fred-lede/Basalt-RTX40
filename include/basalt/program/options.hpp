@@ -58,6 +58,7 @@ struct CommonOptions {
         return peer < peer_reserves_mib.size() ? peer_reserves_mib[peer] : peer_reserve_mib;
     }
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
+    std::string ablate, ablate_mode;
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
     /// --rope-scaling, --rope-scale, --yarn-* ...: taken by the models that extend their context (basalt/model/rope_flags.hpp)
     basalt::model::RopeFlags rope;
@@ -182,6 +183,7 @@ struct CommonOptions {
     int64_t checkpoint_pool_mib = model::flag_default::checkpoint_pool_mib;
     int64_t conversation_cache_prefault_mib = model::flag_default::conversation_cache_prefault_mib;   // diagnostic bounded background park allocation
     int64_t conversation_cache_mib = model::flag_default::conversation_cache_mib;   // opt-in host RAM for independent conversations
+    bool conversation_cache_page_lock = true;
     int conversation_cache_slots = model::flag_default::conversation_cache_slots;
     int64_t conversation_cache_min_free_mib = model::flag_default::conversation_cache_min_free_mib;
     /// --serve: park only conversations of at least N tokens (0 = park every one)

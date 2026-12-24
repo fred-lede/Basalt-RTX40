@@ -34,6 +34,7 @@ public:
         const int w = prefill_window_rows();
         return 2 * (int64_t) (w > 0 ? w : kBetweenRows);
     }
+    int64_t prompt_checkpoint_rows() const override;
     bool prefill_mixed_images() const override { return !e_.mrope_host.empty(); }
     int prefill_mixed_chunk_rows() const override { return (int) std::max<int64_t>(e_.o.prefill_chunk, 0); }
     basalt::model::Result prepare() override;
@@ -64,6 +65,13 @@ public:
     basalt::model::Result set_logit_bias(const float* bias) override;
     basalt::core::DecodeHostTiming::AdaptStats decode_adapt_stats() const override;
     void set_control_vector(bool on) override { basalt::kernels::cvec_set_enabled(on); }
+    bool disk_identity_extra(std::string& out) const override {
+        if (e_.o.cvec_files.empty()) return true;
+        const auto& cv = basalt::kernels::cvec();
+        if (!cv.loaded() || cv.identity.empty()) return false;
+        out = "cvec " + cv.identity;
+        return true;
+    }
     bool window_parts(basalt::core::WindowParts& p) const override { return e_.window_parts(p); }
     bool slot_logit_bias() const override { return true; }
     bool split_pipeline_overlap_check() const override;
@@ -72,6 +80,7 @@ public:
     basalt::model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
+    int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
     uint64_t kv_room_wanted(int64_t positions) override;

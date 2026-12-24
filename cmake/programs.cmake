@@ -74,6 +74,19 @@ endif()
 target_include_directories(basalt PRIVATE ${_gpu_include_directories} ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(basalt PRIVATE models serve_shared engine_session ${_gpu_runtime_target})
 basalt_embed_manifest(basalt)
+if(BASALT_BOLT)
+  target_link_options(basalt PRIVATE LINKER:--emit-relocs,--no-relax)
+  set(_instrumented "$<TARGET_FILE_DIR:basalt>/basalt-instrument")
+  set(_fdata "${CMAKE_BINARY_DIR}/basalt.fdata")
+  add_custom_target(bolt-instrument
+    COMMAND "${BASALT_LLVM_BOLT}" "$<TARGET_FILE:basalt>" --instrument "--instrumentation-file=${_fdata}"
+            "--instrumentation-binpath=${_instrumented}" -o "${_instrumented}"
+    DEPENDS basalt VERBATIM)
+  add_custom_target(bolt-optimize
+    COMMAND "${BASALT_LLVM_BOLT}" "$<TARGET_FILE:basalt>" "--data=${_fdata}" --reorder-blocks=ext-tsp
+            --reorder-functions=cdsort --split-functions --split-all-cold -o "$<TARGET_FILE_DIR:basalt>/basalt-bolt"
+    DEPENDS basalt "${_fdata}" VERBATIM)
+endif()
 include(${CMAKE_CURRENT_LIST_DIR}/doctor.cmake)   # `basalt doctor` and its tests
 # `basalt serve` runs the Python server from the directory above bin/; the engine reads its expert profiles from data/profiles
 
@@ -116,7 +129,7 @@ if(BUILD_TESTING)
   # built from the tokenizer sources with the standard library range checks on, so an out-of-range index aborts the test
   add_executable(tokenizer_test tests/program/tokenizer_test.cpp src/program/tokenizer/bpe.cpp
                  src/program/tokenizer/pretok_qwen35.cpp src/program/tokenizer/pretok_glm4.cpp
-                 src/program/tokenizer/unicode_flags.cpp)
+                 src/program/tokenizer/pretok_cased.cpp src/program/tokenizer/unicode_flags.cpp)
   if(BASALT_MODEL_DEEPSEEK41)
     target_sources(tokenizer_test PRIVATE src/models/deepseek41/tokenizer/pretok_joyai.cpp)
     target_compile_definitions(tokenizer_test PRIVATE BASALT_MODEL_DEEPSEEK41)
@@ -197,6 +210,8 @@ add_dependencies(basalt-bench basalt basalt-device)
 add_dependencies(basalt_bench_objects git_stamp)
 add_dependencies(serve_shared git_stamp)   # the engine's INFO commit=
 target_include_directories(serve_shared PRIVATE ${CMAKE_BINARY_DIR}/stamp ${CMAKE_BINARY_DIR}/generated)
+add_dependencies(basalt git_stamp)          # `basalt --version` names the commit
+target_include_directories(basalt PRIVATE ${CMAKE_BINARY_DIR}/stamp)
 target_include_directories(basalt_bench_objects PRIVATE ${CMAKE_BINARY_DIR}/stamp ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(basalt_bench_objects PUBLIC engine_session platform warnings ${CMAKE_DL_LIBS})
 basalt_embed_manifest(basalt-bench)

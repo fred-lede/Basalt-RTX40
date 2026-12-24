@@ -117,6 +117,9 @@ From Meta's Muse Glimmer 1.5 NVFP4 release (no --sections-from; tools/convert/ch
                      tensors: its NVFP4 projections as NVFP4_PLANES, the rest BF16, every byte as released. --verify
                      takes the same --drafter DIR and compares every drafter tensor byte for byte
 
+From Mistral 5 Nano EXL3 (text and optional MTP):  --exl3 DIR --out MODEL.basalt keeps mul1 routed experts, per-expert
+  rates, dense projections as MXFP8; --tokenizer-from BASE gives tokenizer and geometry from a Mistral 5 pack (alias --base)
+
 From an EXL3 checkpoint (--sections-from with --exl3)
   --exl3 DIR         an ExLlamaV3 EXL3 checkpoint of the model (config.json and the model-NNNNN-of-NNNNN shards). The
                      routed experts keep their trellis words and fp16 scale vectors (tools/convert/exl3_checkpoint.py).
@@ -207,7 +210,6 @@ from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_recor
 from convert_sources import from_checkpoint, from_exl3, requant_dense  # noqa: E402
 from convert_sources import exl3_meta  # noqa: E402,F401
 
-
 def json_safe(v):
     """GGUF metadata as JSON: non-finite floats become strings, which JSON cannot carry."""
     if isinstance(v, float) and not math.isfinite(v):
@@ -216,11 +218,9 @@ def json_safe(v):
         return [json_safe(x) for x in v]
     return v
 
-
 def load_vision_helper():
     import pack_vision
     return pack_vision.vision_sections
-
 
 def export_tokenizer(first_gguf: Path, out_dir: Path) -> list[Path]:
     """The tokenizer files (tools/tokenizer.py) of the model's first shard, written under `out_dir`/tokenizer."""
@@ -228,12 +228,10 @@ def export_tokenizer(first_gguf: Path, out_dir: Path) -> list[Path]:
     tokenizer.extract(first_gguf, out_dir)
     return sorted(p for p in (out_dir / "tokenizer").iterdir() if p.is_file())
 
-
 def source_architecture(first_gguf: Path) -> str | None:
     """`general.architecture` from the first shard's header."""
     from gguf_reader import GGUFFile
     return GGUFFile(first_gguf).metadata.get("general.architecture")
-
 
 def source_tensors(model: S.SourceModel, own_sections=()):
     """(kv, [(name, shard path, absolute offset, size, TensorInfo)]) over every shard, expert tensors and the tensors
@@ -252,7 +250,6 @@ def source_tensors(model: S.SourceModel, own_sections=()):
     tensors.sort(key=lambda x: (order.get(x[1], len(order)), str(x[1]), x[2]))
     return kv, tensors
 
-
 def source_paths(given) -> list[Path]:
     paths = [Path(p) for p in given]
     for p in paths:
@@ -260,14 +257,12 @@ def source_paths(given) -> list[Path]:
             die(f"missing input: {p}")
     return S.expand_shards(paths[0]) if len(paths) == 1 else paths
 
-
 def same_tokens(a, b) -> bool:
     """Two token lists of one vocabulary: equal, except that an unused id may be `[PADn]` in one (llama.cpp's name) and
     `<|reserved_token_n|>` in the other (tiktoken_tokenizer.py's, as in a pack built from the Qwen4 checkpoint)."""
     if a is None or b is None or len(a) != len(b):
         return a == b
     return all(x == y or {x, y} == {f"[PAD{i}]", TT.reserved_name(i)} for i, (x, y) in enumerate(zip(a, b)))
-
 
 def convert(a) -> None:
     out = Path(a.out)
@@ -322,6 +317,7 @@ def convert(a) -> None:
         die("--mtp-dense needs --mtp-source")
 
     err = None
+    model = None
     try:
         print("reading the source GGUFs ...", flush=True)
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
@@ -360,7 +356,9 @@ def convert(a) -> None:
     except S.ConvertError as e:
         err = str(e)
     if err is not None:
-        # Drop every view of the source files so they are unmapped (and deletable) before the process exits.
+        # Close the source handles so the files are deletable before the process exits.
+        if model is not None:
+            model.close()
         model = dense = experts = mtp = None
         gc.collect()
         die(err)
@@ -554,6 +552,8 @@ def convert(a) -> None:
             except OSError:
                 pass
             partial.unlink(missing_ok=True)
+        if model is not None:
+            model.close()
     if err is not None:
         model = dense = experts = mtp = job = None
         gc.collect()
@@ -569,12 +569,10 @@ def convert(a) -> None:
     total = out.stat().st_size
     print(f"done: {len(job.rows)} sections, {total / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
-
 def convert_bf16(a) -> None:
     """--nvfp4: the hy4flash release pack from the BF16 GGUF."""
     import hy4flash_bf16
     hy4flash_bf16.build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_tokenizer)
-
 
 def warn_unofficial():
     msg = ("WARNING: packs converted yourself are significantly slower than the official .basalt files. "
@@ -583,7 +581,6 @@ def warn_unofficial():
         msg = f"\033[1;31m{msg}\033[0m"
     print(msg, file=sys.stderr, flush=True)
 
-
 def checkpoint_model_type(d: Path) -> str | None:
     """The `model_type` of a checkpoint directory's config.json (None when it has none)."""
     cfg = d / "config.json"
@@ -591,14 +588,12 @@ def checkpoint_model_type(d: Path) -> str | None:
         return None
     return json.loads(cfg.read_text(encoding="utf-8")).get("model_type")
 
-
 def convert_muse_gguf(a, ap):
     import museglimmer_gguf
     try:
         museglimmer_gguf.build(a)
     except (KeyError, ValueError, OSError, S.ConvertError) as exc:
         ap.error(str(exc))
-
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -638,6 +633,8 @@ def main():
                     help="ignore GGUF metadata from PREFIX (repeatable); it changes no tensor - a weight-editing "
                          "tool's provenance keys, for one")
     ap.add_argument("--no-vision", action="store_true")
+    ap.add_argument("--no-checkpoint-mtp", action="store_true",
+                    help="omit the embedded draft layer from a standalone Qwen4 MoE checkpoint")
     ap.add_argument("--expert-stats", metavar="STATS.npz",
                     help="round each routed expert to NVFP4 against its inputs' statistics (tools/convert/"
                          "qwen4_expert_stats.py; see checkpoint.expert_stats): mean squares weigh each column's error, "
@@ -691,6 +688,7 @@ def main():
                     help="with --sections-from and --checkpoint or --exl3: Q8_0 projections instead of Q6_K")
     ap.add_argument("--stream-shards", action="store_true",
                     help="with a DeepSeek-V4.1 --checkpoint: shards arrive in file order and are deleted once used")
+    ap.add_argument("--tokenizer-from", "--base", help="Mistral 5 EXL3 tokenizer and geometry from a pack or consolidated directory")
     ap.add_argument("--exl3", metavar="DIR",
                     help="an EXL3 checkpoint: with --sections-from, the language model is read from it")
     ap.add_argument("--chat-template", metavar="FILE",
@@ -724,6 +722,14 @@ def main():
     global _PART_CUT
     _PART_CUT = (a.out, int(a.max_part_gb * 1e9)) if a.out and not (a.into or a.dry_run or a.verify) else None
     ModelWriter.section_limit = int(a.max_part_gb * 1e9)
+    if a.tokenizer_from and not a.exl3:
+        ap.error("--tokenizer-from requires --exl3")
+    if a.no_checkpoint_mtp:
+        if not a.checkpoint or a.sections_from or a.requant_dense_q6k or a.drafter or a.dflash2 or a.splice or a.into:
+            ap.error("--no-checkpoint-mtp needs a standalone Qwen4 MoE --checkpoint")
+        model_type = checkpoint_model_type(Path(a.checkpoint))
+        if model_type not in Q4.TEXT_TYPES or model_type in Q4.DENSE_TYPES:
+            ap.error("--no-checkpoint-mtp needs a Qwen4 MoE checkpoint")
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")
     if a.exl3 and (a.verify or a.dspark or a.dfly or a.dmtp or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k
@@ -840,6 +846,12 @@ def main():
         requant_dense(a)
         return
     if a.exl3:
+        if a.tokenizer_from or (not a.sections_from and (Path(a.exl3) / "config.json").is_file()):
+            if not a.out or a.sections_from or a.checkpoint or a.gguf or a.dense_q8_0 or a.chat_template or a.ngram_from_base or a.dry_run:
+                ap.error("Mistral 5 --exl3 requires --out and accepts --tokenizer-from or --base")
+            import checkpoint_mistral5 as M5
+            M5.build(a, Job, fingerprint, die)
+            return
         if not a.sections_from or a.checkpoint or a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab \
                 or a.compat_bf16 or a.no_vision or a.stream_shards or a.drafter or a.head or a.dry_run or a.dflash2 \
                 or a.nvfp4 or a.hf_dir:
@@ -878,7 +890,7 @@ def main():
                 or a.stream_shards or a.dry_run:
             ap.error("--checkpoint without --sections-from takes only --out, --name, --drafter, --dflash2, --head, "
                      "--experts-mxfp8, --mlp-nvfp4, --workers and --force (a Qwen4 checkpoint also --dense-q8-0, "
-                     "--ple-q, --head-i8, --expert-stats and the --dense-i8 options)")
+                     "--ple-q, --head-i8, --expert-stats, --no-checkpoint-mtp and the --dense-i8 options)")
         if a.head_i8 and not qwen4:
             ap.error("--head-i8 goes with a Qwen4 --checkpoint")
         if a.drafter and not Path(a.drafter).is_dir():
@@ -976,24 +988,12 @@ def main():
         a.name = a.name or arch.default_name(a.gguf[0], GGUFFile(Path(a.gguf[0])).metadata)
     convert(a)
 
-
 _PART_CUT: tuple[str, int] | None = None
-
 
 def cut_into_parts() -> list[str]:
     """After a conversion: a pack over --max-part-gb is cut where it lies into NAME-01.basalt, NAME-02.basalt, ..."""
-    if _PART_CUT is None or not Path(_PART_CUT[0]).is_file() or Path(_PART_CUT[0]).stat().st_size <= _PART_CUT[1]:
-        return []
-    import model_file as M
-    try:
-        files = M.split_in_place(_PART_CUT[0], _PART_CUT[1])
-        M.ModelFile(files[0])
-    except (ValueError, OSError) as e:
-        die(f"{_PART_CUT[0]}: {e}")
-    for f in files:
-        print(f"part {f}  {Path(f).stat().st_size} bytes")
-    return files
-
+    from convert_parts import cut_parts
+    return cut_parts(_PART_CUT, die)
 
 if __name__ == "__main__":
     main()

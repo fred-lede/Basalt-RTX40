@@ -4,6 +4,7 @@
 # working-set lock of a host region (CPU only).
 add_executable(platform_memory_test
   tests/platform/memory_test.cpp
+  tests/platform/memory_commit_test.cpp
   tests/platform/memory_thp_test.cpp)
 target_link_libraries(platform_memory_test PRIVATE core ${_gpu_runtime_target})
 basalt_embed_manifest(platform_memory_test)
@@ -67,6 +68,10 @@ if(Python3_Interpreter_FOUND)
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/bench_seed_test.py
                           $<TARGET_FILE:basalt-bench> $<TARGET_FILE:engine_session_test>)
   set_tests_properties(bench_seed_test PROPERTIES TIMEOUT 60)
+  basalt_cpu_test(NAME device_cli_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/device_cli_test.py
+                          $<TARGET_FILE:basalt-device>)
+  set_tests_properties(device_cli_test PROPERTIES TIMEOUT 30)
 endif()
 
 # An explicit dynamic runtime selection intentionally imports the redistributable DLLs.
@@ -382,6 +387,13 @@ target_link_libraries(slot_meets_test PRIVATE serve_shared warnings)
 basalt_embed_manifest(slot_meets_test)
 basalt_cpu_test(NAME slot_meets_test COMMAND slot_meets_test)
 set_tests_properties(slot_meets_test PROPERTIES TIMEOUT 60)
+# Admission preemption decision against KV pool room (CPU only)
+add_executable(preempt_policy_test tests/program/preempt_policy_test.cpp)
+target_include_directories(preempt_policy_test PRIVATE src/program/serve include)
+target_link_libraries(preempt_policy_test PRIVATE warnings)
+basalt_embed_manifest(preempt_policy_test)
+basalt_cpu_test(NAME preempt_policy_test COMMAND preempt_policy_test)
+set_tests_properties(preempt_policy_test PROPERTIES TIMEOUT 60)
 # Runtime::dispatch between_requests() hooks (CPU only)
 add_executable(between_requests_test tests/program/between_requests_test.cpp)
 target_include_directories(between_requests_test PRIVATE src/program/serve include)
@@ -403,6 +415,19 @@ target_link_libraries(prepare_image_test PRIVATE serve_shared warnings)
 basalt_embed_manifest(prepare_image_test)
 basalt_cpu_test(NAME prepare_image_test COMMAND prepare_image_test)
 set_tests_properties(prepare_image_test PROPERTIES TIMEOUT 60)
+# a read that gave way leaves the KV pool's reach only while its request holds its prompt (CPU only)
+add_executable(partial_owner_test tests/program/partial_owner_test.cpp)
+target_include_directories(partial_owner_test PRIVATE src/program/serve include ${CMAKE_BINARY_DIR}/generated)
+target_link_libraries(partial_owner_test PRIVATE serve_shared warnings)
+basalt_embed_manifest(partial_owner_test)
+basalt_cpu_test(NAME partial_owner_test COMMAND partial_owner_test)
+set_tests_properties(partial_owner_test PROPERTIES TIMEOUT 60)
+add_executable(resume_yield_test tests/program/resume_yield_test.cpp)
+target_include_directories(resume_yield_test PRIVATE src/program/serve include ${CMAKE_BINARY_DIR}/generated)
+target_link_libraries(resume_yield_test PRIVATE serve_shared warnings)
+basalt_embed_manifest(resume_yield_test)
+basalt_cpu_test(NAME resume_yield_test COMMAND resume_yield_test)
+set_tests_properties(resume_yield_test PROPERTIES TIMEOUT 60)
 set_tests_properties(protocol_lines_test PROPERTIES TIMEOUT 60)
 add_executable(auto_plan_test tests/program/auto_plan_test.cpp)
 target_link_libraries(auto_plan_test PRIVATE engine_session warnings)
@@ -433,6 +458,9 @@ target_link_libraries(grammar_tests PRIVATE grammar warnings)
 basalt_embed_manifest(grammar_tests)
 basalt_cpu_test(NAME grammar_tests COMMAND grammar_tests)
 set_tests_properties(grammar_tests PROPERTIES TIMEOUT 300)
+# The llama_schema cases check that unsupported patterns fall back to a string. Also check the diagnostic.
+basalt_cpu_test(NAME grammar_pattern_warning COMMAND grammar_tests --filter llama_schema)
+set_tests_properties(grammar_pattern_warning PROPERTIES PASS_REGULAR_EXPRESSION "basalt grammar: warning: unsupported JSON Schema pattern")
 
 add_executable(script_guard_test tests/program/script_guard_test.cpp)
 target_link_libraries(script_guard_test PRIVATE grammar warnings)

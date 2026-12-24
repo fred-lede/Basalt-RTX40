@@ -6,11 +6,11 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/prefill/mxfp8_scale.cuh"
 #include <cuda_pipeline.h>
+#include "bf16_split.cuh"
 #include "q8_1_put.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
-
 #include <algorithm>
 
 #include <stdexcept>
@@ -95,13 +95,6 @@ __global__ void relu2_kernel(const float* __restrict__ x, float* __restrict__ y,
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const float v = fmaxf(cap * tanhf(x[i] / cap), 0.0f);
         y[i] = v * v;
-    }
-}
-
-__global__ void bf16_lo_kernel(const float* __restrict__ x, uint16_t* __restrict__ hl, int64_t n) {
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
-        const float hi = __uint_as_float((uint32_t) hl[i] << 16);
-        hl[i] = __bfloat16_as_ushort(__float2bfloat16_rn(x[i] - hi));
     }
 }
 
@@ -460,8 +453,8 @@ __device__ __forceinline__ void scan_rows(const float* __restrict__ conv, const 
 
 template <int N>
 __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ ab,
-                                                                   int64_t ld_ab, const float* __restrict__ state,
-                                                                   float* __restrict__ state_out, int rows, int heads,
+                                                                   int64_t ld_ab, const float* state,
+                                                                   float* state_out, int rows, int heads,
                                                                    float* __restrict__ out) {
     bk::pdl_wait();
     scan_rows<N>(conv, ab, ld_ab, state, state_out, rows, heads, out);
@@ -581,8 +574,8 @@ constexpr int kScanBlkRows = kScanBlkWarps * kScanRowsWarp;   // value rows of a
 template <int N>
 __global__ void __launch_bounds__(kScanBlkWarps * 32) gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld,
                                                                                const float* __restrict__ ab,
-                                                                               int64_t ld_ab, const float* __restrict__ state,
-                                                                               float* __restrict__ state_out, int rows, int heads,
+                                                                               int64_t ld_ab, const float* state,
+                                                                               float* state_out, int rows, int heads,
                                                                                float* __restrict__ out) {
     bk::pdl_wait();
     const int lane = threadIdx.x & 31, wl = threadIdx.x >> 5, part = lane & 7, rl = lane >> 3;
@@ -681,8 +674,10 @@ __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* _
         const float v = t[i] * inv * wn[i];
         const size_t col = ((size_t) r * heads + h) * kGdpV + lane + 32 * i;
         if (y) y[col] = v;
-        if constexpr (MX) prefill::mxfp8::put_block(v, codes, col, gridDim.y, heads * kGdpV);
-        else q8_1_put(v, static_cast<Q81*>(codes), col);
+        if (codes) {
+            if constexpr (MX) prefill::mxfp8::put_block(v, codes, col, gridDim.y, heads * kGdpV);
+            else q8_1_put(v, static_cast<Q81*>(codes), col);
+        }
     }
 }
 
@@ -779,6 +774,12 @@ void latent_combine(const float* e, const float* w, int rows, int k, int width, 
     auto kernel = k == 10 && width == 3 * kThreads ? latent_combine_kernel<true> : latent_combine_kernel<false>;
     bk::launch_pdl(kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, norm, eps, out);
     check("latent_combine");
+}
+
+void bf16_split(const float* x, uint16_t* out, int64_t n, void* stream) {
+    if (n <= 0) return;
+    bf16_split_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, out, n);
+    check("bf16_split");
 }
 
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream) {

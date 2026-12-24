@@ -54,7 +54,9 @@ struct Work {
     void* exq = nullptr;
     unsigned long long* ex_ptr = nullptr;
     int32_t *ex_start = nullptr, *ex_ng = nullptr, *ex_dst = nullptr, *ex_tok = nullptr;
+    void* ex_sort = nullptr;
     void* ex_scr = nullptr;
+    void* exl3_dense_scr = nullptr;
     float* scores = nullptr;                                    // score_cap floats: a pass's rows of scores
     int64_t score_cap = 0;
     int pass = 0;                                               // rows an attention pass takes at most
@@ -125,6 +127,7 @@ class Session final : public model::BatchSession {
 public:
     explicit Session(Mistral5Model& m) : m_(m), g_(m.geo()) {}
     ~Session() override;
+    void set_control_vector(bool on) override;
     bool init(std::string& err);
 
     // session_decode.cpp
@@ -149,7 +152,7 @@ public:
         return max_lookup_window() > max_window() && pk_.growth(pos + w_.R) != 0 ? max_window() : 0;
     }
     bool copy_drafts() const override { return true; }
-    std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
+    std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
     // history follows every kept row, drafted or not)
     bool measured_rounds() const override { return true; }
@@ -164,6 +167,7 @@ public:
     void kv_trim(int64_t positions) override;
     void kv_room_take() override;
     std::string kv_pool_line() const override;
+    int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
     size_t running_bytes() const override;
@@ -268,6 +272,7 @@ private:
 
     Mistral5Model& m_;
     const Geometry& g_;
+    int32_t* edit_enabled_ = nullptr;
     cudaStream_t stream_ = nullptr;
     // a window's routed experts run beside the block's mixer and shared expert: forked to side_ after the block's
     // reads, joined before their merge
@@ -296,6 +301,7 @@ private:
     float* h_last_ = nullptr;                // [E] the previous state, immediately before tap_
     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
     int win_rows_ = 0;
+    bool win_inplace_ = false;   // the window's one row updated the kept states in place: settle has nothing to copy
     int win_row0_ = 0;                       // its first row in the window it shared with other sessions
     std::vector<int32_t> win_tok_;           // its tokens
     int64_t mtp_next_ = 0;                   // the MTP caches hold earlier positions, h_last_ holds this row

@@ -1,8 +1,10 @@
 // src/models/mistral5/experts.cpp - see experts.hpp.
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/experts_learn.hpp"
 
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -135,25 +137,30 @@ struct TierExperts::Impl {
         }
         std::fill(job_of.begin(), job_of.end(), -1);
         std::fill(quant.begin(), quant.end(), 0);
+        const cpu::NativeFmt& f = tier->fmt(layer);
+        const bool exl3 = cpu::exl3_supported(f.gu_type);
+        const int limit = exl3 ? std::min(cpu::MAXT, cpu::kExl3MaxTokens) : cpu::MAXT;
         int nj = 0;
         for (int p = 0; p < n; ++p) {
             const int e = ids_m[p], r = p / k;
             if (peer_only || e < 0 || e >= n_expert || on_card[base + e] || on_peer[base + e]) continue;
             int& j = job_of[(size_t) e];
-            if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
+            if (j < 0 || jobs[(size_t) j].nt == limit) {
                 j = nj++;
                 jobs[(size_t) j] = cpu::ExpertJobMulti{};
                 jobs[(size_t) j].blob = blob[base + e];
+                jobs[(size_t) j].fmt = &tier->fmt(layer, e);
             }
             cpu::ExpertJobMulti& job = jobs[(size_t) j];
-            job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
+            job.nact[job.nt] = exl3 ? (const uint8_t*) (x_m + (size_t) r * width) : acts + (size_t) r * cpu::kNativeActBytes;
             job.out[job.nt++] = out_m + (size_t) p * width;
             quant[(size_t) r] = 1;
         }
-        const cpu::NativeFmt& f = tier->fmt(layer);
-        for (int r = 0; r < rows; ++r)
-            if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
         if (nj > 0) {
+            if (!exl3) {
+                for (int r = 0; r < rows; ++r)
+                    if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
+            }
             tier->pool()->start_split_multi_native(f, jobs.data(), nj);
             tier->pool()->finish_split_multi_native();
         }
@@ -259,6 +266,10 @@ struct TierExperts::Impl {
 
     // The copies the window before carried land and the tables take them.
     bool ready(cudaStream_t stream, std::string& err, bool window = false) {
+        if (tier->reads_open() && !tier->await_reads(err)) {
+            fail(err);
+            return false;
+        }
         tier->settle();
         return place(stream, err, window);
     }
@@ -285,8 +296,10 @@ struct TierExperts::Impl {
     }
 
     // The pending window's choices through the tier's lookups and promotions (their copies wait for the next window's
-    // merges, issue_copies).
-    bool learn(std::string& err) {
+    // merges, issue_copies). With file-backed refills (`reads_open`), each layer fences on its merge group before
+    // lookup() can overwrite a victim RAM slot in place, and the final async read finishes before returning so
+    // promotions never copy from an unfinished or failed read.
+    bool learn(std::string& err, bool wait_merge) {
         if (log_rows <= 0) return true;
         // Consecutive prompt windows need not sync between launches. Wait only for the preceding read-back.
         if (const cudaError_t ce = core::window_sync::host_sync(log_done); ce != cudaSuccess) {
@@ -294,24 +307,42 @@ struct TierExperts::Impl {
             return false;
         }
         const int n = log_rows * k;
+        const bool refill = tier->reads_open();
         tier->begin_token(log_rows);
-        for (int l = 0; l < learn_layers; ++l) {   // the MTP block's experts move with the main layers' only
-            const int32_t* ids = h_log + (size_t) l * log_stride(log_rows);
-            int nu = 0;
-            for (int i = 0; i < n; ++i) {
-                const int32_t e = ids[i];
-                if (e < 0) continue;
-                bool seen = false;
-                for (int j = 0; j < nu && !seen; ++j) seen = uniq[j] == e;
-                if (!seen) uniq[nu++] = e;
-            }
-            if (nu == 0) continue;
-            tier->stamps_of(l, uniq.data(), nu, before.data());
-            core::ExpertTier::Lookup lk;
-            if (!tier->lookup(l, uniq.data(), nu, lk, err)) return false;
-            tier->promote(l, lk);
-            tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
-        }
+        int nu = 0;
+        const int32_t* ids = nullptr;
+        const size_t stride = log_stride(log_rows);
+        const bool ok = learn_layers_ordered(
+            learn_layers, layers_per_event, refill, wait_merge,
+            [&](int l) {
+                ids = h_log + (size_t) l * stride;
+                nu = 0;
+                for (int i = 0; i < n; ++i) {
+                    const int32_t e = ids[i];
+                    if (e < 0) continue;
+                    bool seen = false;
+                    for (int j = 0; j < nu && !seen; ++j) seen = uniq[(size_t) j] == e;
+                    if (!seen) uniq[(size_t) nu++] = e;
+                }
+                return nu > 0;
+            },
+            [&](int group, std::string& e) {
+                if (const cudaError_t ce = core::window_sync::host_sync(done_ev[(size_t) group]); ce != cudaSuccess) {
+                    e = std::string("merge fence: ") + cudaGetErrorString(ce);
+                    return false;
+                }
+                return true;
+            },
+            [&](int l, std::string& e) {
+                tier->stamps_of(l, uniq.data(), nu, before.data());
+                core::ExpertTier::Lookup lk;
+                if (!tier->lookup(l, uniq.data(), nu, lk, e)) return false;
+                tier->promote(l, lk);
+                tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
+                return true;
+            },
+            [&](std::string& e) { return tier->await_reads(e); }, err);
+        if (!ok) return false;
         log_rows = 0;
         return true;
     }
@@ -371,9 +402,10 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         return nullptr;
     }
     // RAM promotions can wait for several merges, saving external event nodes in the graph.
-    // Keep the peer refill and doorbell order unchanged, with a release at every layer.
+    // Keep peer refills, file-backed refills and doorbell order unchanged, with a release at every layer so
+    // disk-backed reads start immediately after layer 0 and overlap all but the final layer.
     p.learn_layers = g.n_moe;
-    p.layers_per_event = tier.peers().empty() ? 4 : 1;
+    p.layers_per_event = tier.peers().empty() && !tier.reads_open() ? 4 : 1;
     p.done_ev.assign((size_t) ((p.learn_layers + p.layers_per_event - 1) / p.layers_per_event), nullptr);
     for (cudaEvent_t& e : p.done_ev)
         if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
@@ -473,11 +505,13 @@ void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const 
 
 void TierExperts::issue_copies() {
     Impl& p = *impl_;
-    if (!p.off) return;
+    if (std::string ignored; !p.off || failed(ignored)) return;
     // the window before's choices, read while this window runs (its own log lands after its kernels, end_window)
-    if (std::string err; !p.learn(err)) p.fail(err);
-    for (int l = 0; l < p.learn_layers; ++l)
-        p.tier->issue_after(l, p.done_ev[(size_t) (l / p.layers_per_event)]);
+    learn_and_issue_ordered(
+        p.learn_layers, p.layers_per_event,
+        [&](std::string& err) { return p.learn(err, /*wait_merge=*/true); },
+        [&](int l, int group) { p.tier->issue_after(l, p.done_ev[(size_t) group]); },
+        [&](const std::string& err) { p.fail(err); });
 }
 
 void TierExperts::end_window(int rows, cudaStream_t stream) {
@@ -507,7 +541,19 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;
     if (!p.off) return true;
     if (failed(err)) return false;
-    return p.ready(stream, err) && p.learn(err);
+    if (p.tier->reads_open()) {
+        if (!p.learn(err, /*wait_merge=*/false)) {
+            p.fail(err);
+            return false;
+        }
+        return p.ready(stream, err);
+    }
+    if (!p.ready(stream, err)) return false;
+    if (!p.learn(err, /*wait_merge=*/false)) {
+        p.fail(err);
+        return false;
+    }
+    return true;
 }
 
 bool TierExperts::failed(std::string& err) const {
