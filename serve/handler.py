@@ -18,8 +18,8 @@ from serve import ROOT
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, QueueFull, QueueTimeout, ServerPaused, ServerStarting)
-from serve.security import (frame_ancestors, host_allowed, host_names_for, key_matches, loopback_request, origin_allowed,
-                            page_origin, peer_of, remote_reason, url_host)
+from serve.security import (frame_ancestors, host_allowed, host_names_for, key_matches, loopback_request, may_edit,
+                            origin_allowed, page_origin, peer_of, remote_reason, url_host)
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
 from serve.prompt import ContextOverflow
@@ -30,7 +30,7 @@ from serve.service import Service
 from serve.util.ui_state import UIState, stream_state
 from serve.handler_body import BadBody, body_reading
 from serve.handler_chat import ChatRoutes
-from serve.handler_pages import CONTROL_BODY_MAX, page_routes
+from serve.handler_pages import CONFIG_ROUTES, CONTROL_BODY_MAX, page_routes
 from serve.handler_raw import RawRoutes
 from serve.api.openapi import docs_page, spec as openapi_spec
 
@@ -75,6 +75,9 @@ OWN_PAGE_ROUTES = {
     "/models/unload": "the model can be loaded or unloaded",
     "/api/pricing": "pricing can be changed",
     "/api/totals-reset": "totals can be reset",
+    "/api/salty/propose": "a config change can be proposed",
+    "/api/salty/save": "the config can be changed",
+    **CONFIG_ROUTES,
     "/v1/vram": "the VRAM reserve can be changed",
     "/v1/trace": "a trace dump can be written",
     "/v1/cache/clear": "the conversation cache can be emptied",
@@ -103,6 +106,7 @@ WEB_PATHS = frozenset({
     "", "/api-monitor", "/status",
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
+    "/api/salty/propose", "/api/salty/save", *CONFIG_ROUTES,
     "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear", "/shutdown",
 })
@@ -113,6 +117,8 @@ BOTH_PATHS = frozenset({"/health", "/api/health", "/openapi.json", "/docs", "/re
 def _serves(path: str, surface) -> bool:
     """Whether this listener answers `path`: one socket (surface None) answers everything; split, the page's own
     routes answer on the web listener and the client APIs on the API listener, each 404ing the other's."""
+    if (path == "/api/config" or path.startswith("/api/config/")) and path not in CONFIG_ROUTES:
+        return False
     if surface is None or path in BOTH_PATHS:
         return True
     web = path in WEB_PATHS or path.startswith(WEB_PREFIXES)
@@ -492,7 +498,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     stream_logs(self, shared.logs)
             elif path == "/api/state/stream":
                 if self._authorized():
-                    stream_state(self, self.server.ui_state)
+                    stream_state(self, self.server.ui_state,
+                                 may_edit(self.client_address, self.headers, shared.api_key, shared.host_names))
             elif path in ("/health", "/api/health"):
                 if router.registering and not router.services:
                     return self._json(503, {"status": "starting", "service": "basalt", "api_key": bool(shared.api_key),
@@ -627,6 +634,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 req = json.loads(self._body(body_limit) or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                if path in ("/api/salty/propose", "/api/salty/save"):
+                    return self._salty_change(path, req)
+                if path in CONFIG_ROUTES:
+                    return self._config_text(path.rpartition("/")[2], req)
                 if path in ("/sleep", "/wake"):
                     if req and set(req) != {"model"}:
                         raise ValueError('send an empty JSON object, or {"model": NAME}')

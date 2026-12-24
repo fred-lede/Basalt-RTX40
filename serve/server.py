@@ -40,6 +40,9 @@ from serve.config import (build_parser, check_engine_flags,  # noqa: E402
 from serve.engine import process as engine_process  # noqa: E402
 from serve.engine import lifeline  # noqa: E402
 from serve.engine import suspend  # noqa: E402
+from serve.util.telemetry import machine_cards  # noqa: E402
+from serve.config_edit import ConfigEditor  # noqa: E402
+from serve.config_text import ConfigText  # noqa: E402
 from serve.engine.errors import EngineStartError  # noqa: E402
 from serve.engine.image_source import image_sources_of  # noqa: E402
 from serve.engine.flags import flag_int, flag_value  # noqa: E402
@@ -759,6 +762,9 @@ def main() -> int:
                           Path(m.model).name if m.model else "basalt",
                           configured_max_context(cli_engine, file_engine))
                          for m, _, file_engine, cli_engine in settings])
+    shared.config_editor = ConfigEditor(a.config, sys.argv[1:], a.engine_bin, lambda: [(s.name, s.file) for s in registry.slots],
+                                        cards=list if a.mock_engine else machine_cards)
+    shared.config_text = ConfigText(shared.config_editor)
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
                     queue_timeout=a.queue_timeout, pool_spread=a.pool_spread)
     stop_request = threading.Event()       # POST /shutdown: the loop below takes Ctrl+C's exit path
