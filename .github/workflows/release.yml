@@ -1,11 +1,9 @@
 name: release
 
-# A published release gets one archive per platform, built from the release's tag and attached to it.
-# workflow_dispatch rebuilds the archives of an existing release (`tag` is its tag, e.g. Basalt-RTX40-v0.1.0).
-# Releases made with the workflow's own GITHUB_TOKEN do not start workflows; create them with a user token (`gh release`).
+# workflow_dispatch builds one archive per platform from the existing release's tag and attaches them to it
+# (`tag` is its tag, e.g. Basalt-RTX40-v0.1.0). Publishing a release does not start this workflow: the draft's
+# archives are built here before publishing, so publishing must not start a second build.
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       tag:
@@ -17,12 +15,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.event.release.tag_name || inputs.tag }}
+  group: release-${{ inputs.tag }}
   cancel-in-progress: false
 
 env:
   CUDA_VERSION: "13.0.2"
-  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  TAG: ${{ inputs.tag }}
 
 jobs:
   # A release whose changelog entry is not complete (tools/check_changelog.py) stops here, before anything is built: the
@@ -103,13 +101,16 @@ jobs:
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
 
-      # a release archive holds every model: the registrations the configure wrote are cmake/models.cmake's whole list
-      - name: Every model is in the build
+      - name: Check release registrations against the non-deprecated models
         run: |
-          want=$(sed -n 's/^set(BASALT_BUILTIN_MODELS \(.*\))$/\1/p' cmake/models.cmake | tr ' ' '\n' | sort)
+          want=$(awk -F '[ ()]+' '
+            $2 == "BASALT_BUILTIN_MODELS" { for (i = 3; i < NF; i++) known[$i] = 1 }
+            $2 == "BASALT_DEPRECATED_MODELS" { for (i = 3; i < NF; i++) deprecated[$i] = 1 }
+            END { for (m in known) if (!(m in deprecated)) print m }
+          ' cmake/models.cmake | sort)
           have=$(tr -d '\r' < build/generated/builtin_models.inc | sed -n 's/^BASALT_BUILT_MODEL(\(.*\))$/\1/p' | sort)
           if [ -z "$want" ] || [ "$want" != "$have" ]; then
-            echo "the build registers [${have//$'\n'/ }], not every model [${want//$'\n'/ }]" >&2
+            echo "the build registers [${have//$'\n'/ }], expected [${want//$'\n'/ }]" >&2
             exit 1
           fi
 

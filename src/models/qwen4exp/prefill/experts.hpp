@@ -103,14 +103,16 @@ struct Prefill::Run::Chunk::Experts {
         form.scale_down = mmq_dt == GGML_TYPE_NVFP4;
         return form;
     }
-    // NVFP4 experts: FP4 block-scaled tensor cores, read in place from the blobs
-    // Ada fork: no card of this build has the FP4 block-scaled tensor cores (12.0+), so the FP4 prompt
-    // read never qualifies; the MMQ and grouped paths below serve every NVFP4 pack.
-    const bool fp4_l = false;
-    const bool fused_nat = use_mmq && stream_all && lay.native &&
+    // NVFP4 experts: the FP4 path, read in place from the blobs (12.0+ block-scaled tensor cores upstream; the
+    // sm_89 FP16-MMA kernel of prefill/moe_fp4.cu here, through run_group).  The tensor-parallel batches have no
+    // Ada kernel yet, so TP keeps MMQ.
+    const bool fp4_l = use_mmq && lay.native && mmq_gt == GGML_TYPE_NVFP4 && mmq_dt == GGML_TYPE_NVFP4 &&
+                       lay.fmt[(size_t) l].tail != 0 && T >= FP4_MIN_TOKENS && m.tp_sync == nullptr;
+    // (the fused int8 kernels keep no FP32 input of the down product: a run whose adapter needs it takes MMQ)
+    const bool fused_nat = use_mmq && stream_all && !chunk.expert_steps && lay.native &&
                            fused::native_supported(mmq_gt, mmq_dt, mmq_ut, lay.fmt[(size_t) l].n_embd,
                                                    lay.fmt[(size_t) l].n_ff);
-    const bool fused_l = (use_mmq && stream_all && !lay.native && fused::enabled()) || fused_nat;
+    const bool fused_l = (use_mmq && stream_all && !lay.native && !chunk.expert_steps && fused::enabled()) || fused_nat;
     // GPU-grouped host-sync-free flat NVFP4 path: eliminates per-layer cudaStreamSynchronize and CPU scatter.
     const bool fp4_fused_l = fp4_l && stream_all && !fused_l && !ppc &&
                              fp4_fused_layout((size_t) m.T, m.src != nullptr);
@@ -222,7 +224,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     int32_t* ids_h = grp_mapped ? m.grp_host : m.ids_host.data();
     int32_t* slot_h = grp_mapped ? m.grp_host + m.grp_tk : m.slot_host.data();
     int32_t* src_h = grp_mapped ? m.grp_host + 2 * m.grp_tk : m.src_host.data();
-    const bool cpu_maybe = owner.cpu_pool_ != nullptr && !stream_all && m.tp_sync == nullptr && m.src != nullptr && lay.native &&
+    const bool cpu_maybe = owner.cpu_pool_ != nullptr && !chunk.expert_steps && !stream_all && m.tp_sync == nullptr && m.src != nullptr && lay.native &&
                            owner.next_ == nullptr && owner.stage_lb_ == 0;
     const bool pre_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
     std::vector<char> on_peer;

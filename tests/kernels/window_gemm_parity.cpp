@@ -159,7 +159,7 @@ void parity_swiglu(int64_t rows, int64_t K) {
                 "FP4 gate+up", max_abs, max_rel, worst, ok ? "" : "  FAIL");
     if (!ok) ++fails;
     int diff = 0;
-    for (int T : {1, 3, 8, 9, 16, 17, 32, 33, 40, 48, 56, 63}) {
+    for (int T : {1, 3, 6, 7, 8, 9, 15, 16, 17, 24, 25, 32, 33, 40, 48, 49, 56, 63}) {
         // Keep the last input at the end of each window, moving it to a different column each time.
         wg::pack(d_x + (R - T) * K, K, K, T, act, nullptr);
         const float* expected = h16.data() + (R - T) * rows;
@@ -170,6 +170,13 @@ void parity_swiglu(int64_t rows, int64_t K) {
         diff += std::memcmp(ht.data(), expected, (size_t) T * rows * 4) != 0;
         const auto packed = down((const uint16_t*) d_h16, (size_t) T * rows);
         for (size_t i = 0; i < packed.size(); ++i) diff += packed[i] != bf16_of(expected[i]);
+        if (T <= 17) {   // decode feeds the down projection directly, without a float output
+            c.m[0].y = nullptr;
+            cudaMemset(d_h16, 0xFF, (size_t) T * rows * 2);
+            wg::gemm(c, act, T, ws, nullptr);
+            diff += packed != down((const uint16_t*) d_h16, (size_t) T * rows);
+            c.m[0].y = d_h;
+        }
     }
     std::printf("%-24s SwiGLU rows bitwise across T: %s\n", "FP4 gate+up", diff ? "DIFFER  FAIL" : "yes");
     if (diff) ++fails;
@@ -222,7 +229,7 @@ void parity_q8(int64_t rows, int64_t K) {
             worst = std::max(worst, std::fabs(y[(size_t) t * rows + r] - sum) / std::max(sa, 1e-30));
         }
     int diff = 0;
-    for (int T : {1, 5, 8, 9, 16, 17, 32}) {
+    for (int T : {1, 5, 8, 9, 16, 17, 24, 25, 32, 48, 49}) {
         cudaMemset(d_y2, 0, (size_t) R * rows * 4);
         c.m[0].y = d_y2;
         wg::gemm(c, act, T, ws, nullptr);
@@ -311,18 +318,20 @@ void parity_packs() {
         wg::norm_pack(d_x16, d_w, 1e-6f, K, R, a2, d_xn2, nullptr);
         const auto c1 = down((const uint8_t*) a1, wg::act_bytes(K)), c2 = down((const uint8_t*) a2, wg::act_bytes(K));
         const auto m1 = down(d_xn, (size_t) R * K), m2 = down(d_xn2, (size_t) R * K);
-        // norm_pack_bf16_vec8_kernel (upstream 67fca04f) accumulates ss over 8 warps of contiguous uint4 chunks while
-        // rms_norm_rows_bf16_kernel strides 512 threads over 16: the order differs, so ss lands ~1 fp32 ULP apart,
-        // every xn moves <= 2 ULP and a few packed bf16 rows take one step. The scalar fallback stays bit-for-bit
-        // (checked below) and the fp32-rows check above keeps its freeze; the vec8 predicate is bound, frozen here.
-        size_t flips = 0; double mrel = 0.0;
-        for (size_t i = 0; i < m1.size(); ++i)
-            mrel = std::max(mrel, (double)std::fabs(m2[i] - m1[i]) / ((double)std::fabs(m1[i]) + 1e-30));
-        for (size_t i = 0; i + 1 < c1.size(); i += 2) flips += (c1[i] != c2[i] || c1[i + 1] != c2[i + 1]);
-        const bool ok16 = mrel <= 1e-6 && flips <= 8;   // frozen at this box's measured max (rel 3.25e-07, 2 flips) + headroom
-        std::printf("%-24s norm_pack (BF16 rows) bound: rel %.2e, %zu packed values differ: %s\n", "packs", mrel, flips,
-                    ok16 ? "yes" : "NO  FAIL");
+        const bool ok16 = c1 == c2 && std::memcmp(m1.data(), m2.data(), m1.size() * 4) == 0;
+        std::printf("%-24s norm_pack (BF16 rows) == rms_norm_rows + pack: %s\n", "packs", ok16 ? "yes" : "NO  FAIL");
         if (!ok16) ++fails;
+        // The packed-only caller omits the FP32 copy. Poison the
+        // packed output so a missing store cannot reuse the previous row.
+        for (int t : {1, 3, 8, 16}) {
+            cudaMemset(a2, 0xff, (size_t) t * K * 2);
+            wg::norm_pack(d_x16, d_w, 1e-6f, K, t, a2, nullptr, nullptr);
+            const auto packed = down((const uint8_t*) a2, (size_t) t * K * 2);
+            if (std::memcmp(c1.data(), packed.data(), packed.size()) != 0) {
+                std::printf("BF16 norm_pack without FP32 output T=%d FAIL\n", t);
+                ++fails;
+            }
+        }
         cudaFree(d_x16);
     }
     cudaFree(d_x); cudaFree(d_w); cudaFree(d_xn); cudaFree(d_xn2); cudaFree(a1); cudaFree(a2);
@@ -860,13 +869,13 @@ int main(int argc, char** argv) {
         bench_layer(argc > 2 ? std::atoi(argv[2]) : 16, argc > 3 ? std::atof(argv[3]) : 10.0);
         return 0;
     }
-    if (argc > 1 && std::strcmp(argv[1], "--bench-glimmer") == 0) {   // Muse Glimmer's layer, random weights, a solo window
+    if (argc > 1 && std::strcmp(argv[1], "--bench-glimmer") == 0) {   // Muse Glimmer's layer, random weights
         const int reps = argc > 2 ? std::atoi(argv[2]) : 1;
         for (int i = 0; i < reps; ++i) {
-            bench_call("FP4 qgkv 8704x6656", wg::Format::Nvfp4, 8704, 6656, false, true, {8, 16});
-            bench_call("FP4 o 6656x4096", wg::Format::Nvfp4, 6656, 4096, false, true, {8, 16});
-            bench_call("FP4 gate+up 19968x6656", wg::Format::Nvfp4, 19968, 6656, true, true, {8, 16});
-            bench_call("FP4 down 6656x19968", wg::Format::Nvfp4, 6656, 19968, false, true, {8, 16});
+            bench_call("FP4 qgkv 8704x6656", wg::Format::Nvfp4, 8704, 6656, false, true, {8, 16, 24, 32, 48, 64});
+            bench_call("FP4 o 6656x4096", wg::Format::Nvfp4, 6656, 4096, false, true, {8, 16, 24, 32, 48, 64});
+            bench_call("FP4 gate+up 19968x6656", wg::Format::Nvfp4, 19968, 6656, true, true, {8, 16, 24, 32, 48, 64});
+            bench_call("FP4 down 6656x19968", wg::Format::Nvfp4, 6656, 19968, false, true, {8, 16, 24, 32, 48, 64});
         }
         return 0;
     }

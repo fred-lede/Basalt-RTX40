@@ -1,6 +1,7 @@
 #include "state.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "layout.hpp"
+#include "basalt/kernels/adapter.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -43,9 +44,10 @@ namespace detail {
 int64_t g_stream_all_min = Prefill::kStreamAllMinDefault;
 int g_ring_depth = kPrefillRingDeep;
 double g_pinned_share = 1.0;
+bool g_adapted_experts = false;
 // Whether the fused experts' buffers apply: a streamed chunk of a pack the fused kernels cover.
 bool fused_ring() {
-    if (!fused::enabled()) return false;
+    if (!fused::enabled() || g_adapted_experts) return false;   // (an adapted chunk's layers run MMQ: Experts::fused_nat)
     const basalt::kernels::cpu::ExpertLayout& lay = basalt::kernels::cpu::expert_layout();
     if (!lay.native) return true;
     // EVERY layer: fused_layout() shrinks the MoE buffers to the fused path's needs, so a layer the native kernels do
@@ -107,11 +109,17 @@ size_t act_plane_bytes(size_t T, bool native_dense) {
     return native_dense ? std::max(i8b, q8::act_bytes((int64_t) T, D)) : i8b;
 }
 size_t native_floats() { return (size_t) (kNativeTokens * std::max({C, 2 * ZV, N, SFF})); }
-uint64_t gdn_set_bytes(size_t T, bool native_dense) {
+// the norm's FP16 rows: a native out projection's input, or an adapter's
+bool norm_rows(const core::ModelGeometry& g) { return g.native_dense || g.adapter_rank > 0; }
+size_t adapter_floats(const core::ModelGeometry& g, size_t T) {
+    using basalt::kernels::adapter::scratch_floats;   // three projections of one input, or every residual stream
+    return std::max(scratch_floats(3, (int64_t) T, g.adapter_rank), scratch_floats(1, (int64_t) T * g.hc, g.adapter_rank));
+}
+uint64_t gdn_set_bytes(size_t T, bool norm_rows) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<uint16_t>(T * C, ok); a.take<uint16_t>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
     a.take<float>(T * HV, ok); a.take<uint8_t>(gdn_work_bytes((int64_t) T, (int) HV), ok); a.take<uint16_t>(T * ZV, ok);
-    if (native_dense) a.take<uint16_t>(T * ZV, ok);   // the norm's rows for a native out projection
+    if (norm_rows) a.take<uint16_t>(T * ZV, ok);
     return a.used;
 }
 // the hyper-connection's rows kept between halves: the bottleneck, and with BF16 matrices the gated rows, the
@@ -233,13 +241,10 @@ bool fused_layout(size_t T, bool src) {
 struct MoeBufs { size_t gu, h, xq, hq; };
 // An NVFP4 pack's prompt experts run on the FP4 tensor cores: the activation planes, token scales and tile tables sit
 // in Xq (the layer's token planes) and Hq (H planes).
-// Only when every card the engine uses has them (compute capability 12.x). The process sees only its own cards
-// Ada fork: every card of every build here is sm_89, which has no FP4 block-scaled tensor cores (12.0+).
-bool fp4_tensor_cores() { return false; }
 bool fp4_pack() {
     static const bool any = [] {
         const auto& lay = basalt::kernels::cpu::expert_layout();
-        if (!lay.native || !fp4_tensor_cores()) return false;
+        if (!lay.native) return false;
         for (const auto& f : lay.fmt)
             if (f.gu_type == GGML_TYPE_NVFP4 && f.d_type == GGML_TYPE_NVFP4 && f.tail != 0) return true;
         return false;
@@ -258,7 +263,7 @@ bool fp4_every_layer() {
     static const bool all = [] {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         const MmqPlan& mp = mmq_plan();
-        if (!lay.native || lay.fmt.empty() || !mp.any || mp.layer.size() < lay.fmt.size() || !fp4_tensor_cores())
+        if (!lay.native || lay.fmt.empty() || !mp.any || mp.layer.size() < lay.fmt.size())
             return false;
         for (size_t l = 0; l < lay.fmt.size(); ++l)
             if (!mp.layer[l] || lay.fmt[l].gu_type != GGML_TYPE_NVFP4 || lay.fmt[l].d_type != GGML_TYPE_NVFP4 ||
@@ -271,7 +276,7 @@ bool fp4_every_layer() {
 // GPU-grouped host-sync-free flat NVFP4 layout: holds BF16 H and FP4 H planes for all T * K rows (eliminating per-layer
 // cudaStreamSynchronize and CPU scatter while still shrinking total MoE scratch by removing unused GU & tiled Xq).
 bool fp4_fused_layout(size_t T, bool src) {
-    return src && fused::built() && !fused_ring() && fp4_every_layer() && ring_slots(T) > STAGE &&
+    return src && fused::built() && !fused_ring() && fp4::batch_supported() && fp4_every_layer() && ring_slots(T) > STAGE &&
            (int64_t) T >= std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS);
 }
 // Rows of GU and H a group's products hold at once.  The FP4 path indexes them by the group's own rows and splits a
@@ -443,6 +448,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.nat = o.take<float>(native_floats(), ok);
         m.gemm.bind_native(m.nat, (int64_t) native_floats());
     }
+    if (m.g->adapter_rank > 0) m.ad_z = o.take<float>(adapter_floats(*m.g, T), ok);
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
@@ -458,7 +464,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         // the indexer's scores take as many queries a call as the region holds anyway (at least 256, at most 4096):
         // fuller grids for the scorer and the top-k, no extra memory; the ids do not depend on the batch
         const uint64_t moe_bytes = moe_set_bytes(T, m.g->n_expert, fz, fp4_fz);
-        const uint64_t others = std::max({gdn_set_bytes(T, m.g->native_dense), moe_bytes, hc_set_bytes(T, m.g->hc_bf16, moe_bytes)});
+        const uint64_t others = std::max({gdn_set_bytes(T, norm_rows(*m.g)), moe_bytes, hc_set_bytes(T, m.g->hc_bf16, moe_bytes)});
         m.sel_batch = 256;
         while (m.sel_batch * 2 <= std::min<int64_t>(4096, ((int64_t) T + 255) / 256 * 256) &&
                qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch * 2, m.attn_batch, s, m.qsa_bf16) <= others)
@@ -489,7 +495,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.qkv = a.take<uint16_t>(T * C, ok); m.z = a.take<uint16_t>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
         m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.gdn_work = a.take<uint8_t>(gdn_work_bytes((int64_t) T, (int) HV), ok);
         m.y = a.take<uint16_t>(T * ZV, ok);
-        if (m.g->native_dense) m.yn = a.take<uint16_t>(T * ZV, ok);
+        if (norm_rows(*m.g)) m.yn = a.take<uint16_t>(T * ZV, ok);
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
         if (m.qsa_bf16) {
@@ -569,10 +575,12 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
         err = "prefill: relayout needs borrowed buffers and a chunk of at most " + std::to_string(m.T_max);
         return false;
     }
-    if (cudaStreamSynchronize(m.cs) != cudaSuccess || cudaStreamSynchronize(m.copy) != cudaSuccess) {
+    if (cudaStreamSynchronize(m.cs) != cudaSuccess || cudaStreamSynchronize(m.copy) != cudaSuccess ||
+        (m.history_copy != nullptr && cudaStreamSynchronize(m.history_copy) != cudaSuccess)) {
         err = "prefill: relayout: the stream failed";
         return false;
     }
+    m.history_busy = false;
     bool ok = true;
     Alloc o;
     o.base = (uint8_t*) borrow;
@@ -600,8 +608,10 @@ float* Prefill::Impl::mixed32(int64_t T, void* stream) {
 }
 
 void Prefill::set_stream_all_min(int64_t tokens) { g_stream_all_min = tokens; }
+void Prefill::set_adapted_experts(bool on) { g_adapted_experts = on; }
 void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
 void Prefill::set_cpu_share(double share) { impl_->cpu_share_now = std::max(0.0, std::min(share, 1.0)); }
+void Prefill::set_link_gbps(double gbps) { impl_->link_gbps = gbps > 0.0 ? gbps : 0.0; }
 void Prefill::set_ring_depth(int slots) { g_ring_depth = std::max(STAGE + 1, std::min(slots, kPrefillRingDeep)); }
 int Prefill::ring_depth() const { return impl_->ring; }
 double Prefill::pinned_share() { return g_pinned_share; }
@@ -629,13 +639,14 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
     o.take<uint8_t>(act_plane_bytes(T, g.native_dense), ok);
     if (g.native_dense) f(native_floats());
+    if (g.adapter_rank > 0) f(adapter_floats(g, T));
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     const int64_t cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g.native_dense), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
+    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, norm_rows(g)), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
                                        hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)))}), ok);
     if (!tp || mmq_plan().fallback)
