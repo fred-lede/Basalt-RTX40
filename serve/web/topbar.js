@@ -87,6 +87,7 @@ const BTBar = (function () {
     check: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>`,
     sleep: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8.5h4.5L2 14h4.5M8.5 5H12L8.5 9H12M13 2h2l-2 2.6h2"/></svg>`,
     power: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v5.5"/><path d="M4.6 4.2a5 5 0 1 0 6.8 0"/></svg>`,
+    stop: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><rect x="4.5" y="4.5" width="7" height="7" rx="1.5"/></svg>`,
     eye: `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="1.5"/><circle cx="8.5" cy="10" r="1.5"/><path d="m4 17 5-4 4 3 3-2.5 4 3.5"/></svg>`,   // the landing page's Images icon
     film: `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="13" height="12" rx="1.5"/><path d="m16 10.5 5-3v9l-5-3z"/></svg>`,   // and its Video icon
     globe: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M2 8h12"/><path d="M8 2c1.9 1.8 2.6 3.8 2.6 6S9.9 12.2 8 14c-1.9-1.8-2.6-3.8-2.6-6S6.1 3.8 8 2z"/></svg>`,
@@ -106,17 +107,25 @@ const BTBar = (function () {
   // or loaded, or no longer loaded); a failed post restores the controls and the bar says so
   let pending = null, failed = null;
   const ACT = () => ({ "v1/load": [t("ui.loadingEllipsis"), t("ui.loadFailed")], "v1/unload": [t("ui.unloading"), t("ui.unloadFailed")],
-                       "sleep": [t("ui.goingToSleep"), t("ui.sleepFailed")], "wake": [t("ui.wakingUp"), t("ui.wakeFailed")] });
+                       "sleep": [t("ui.goingToSleep"), t("ui.sleepFailed")], "wake": [t("ui.wakingUp"), t("ui.wakeFailed")],
+                       "shutdown": [t("ui.stopping"), t("ui.stopFailed")] });
+
+  // POST /shutdown answered: the server is leaving, so cover the page; no stale figure may read as live
+  function stopScreen() {
+    const el = document.getElementById("stopped");
+    if (el) el.hidden = false;
+  }
 
   function control(path, id) {
     if (pending) return;
     const p = pending = { path, id, ok: false };
     render();
     fetch(path, { method: "POST", headers: { "Content-Type": "application/json", ...(key() ? { Authorization: `Bearer ${key()}` } : {}) },
-                  body: JSON.stringify({ model: id }) })   // every control names its model
+                  body: JSON.stringify(path === "shutdown" ? {} : { model: id }) })   // every control names its model but stop
       .then(async r => {
         if (!r.ok) throw new Error(await r.json().then(j => (j.error || {}).message, () => null) || `HTTP ${r.status}`);
         p.ok = true;           // the next reading of the models list settles it
+        if (path === "shutdown") stopScreen();
       })
       .catch(e => { if (pending === p) pending = null; failed = { path, message: e.message, until: Date.now() + 8000 }; render(); });
   }
@@ -255,6 +264,13 @@ const BTBar = (function () {
   function morePop(v) {
     const langs = Object.keys(BTI18N.names).map(c => `<button type="button" class="mi lng" role="menuitemradio" aria-checked="${c === BTI18N.lang}" data-k="l:${c}" data-lang="${c}">`
       + `<span class="tx">${esc(BTI18N.names[c])}</span>${c === BTI18N.lang ? ICO.check : ""}</button>`).join("");
+    let un = "";
+    if (!v.off) {
+      const stop = confirmStop
+        ? `<div class="mi stop cf1" data-k="x:ask">${ICO.stop}<span class="tx">${esc(t("topbar.stopAsk"))}</span><button type="button" class="ckb" data-k="x:ok" data-act="stop" aria-label="${esc(t("topbar.stopConfirm"))}" title="${esc(t("topbar.stopConfirm"))}">${ICO.check}</button></div>`
+        : `<button type="button" class="mi stop" data-k="x:ask" data-act="askStop">${ICO.stop}<span class="tx">${esc(t("topbar.stopServer"))}</span></button>`;
+      un = `<div class="hr"></div>` + stop;
+    }
     return pp(" r", `<div class="lab">${esc(t("topbar.address"))}</div><div class="fld"><span>${esc(location.host)}</span>`
       + `<button type="button" data-k="copy" data-act="copy" class="${copied ? "ok" : ""}" aria-label="${esc(t("topbar.copyAddress"))}" title="${esc(t("topbar.copyAddress"))}">${copied ? ICO.check : ICO.copy}</button></div>`
       + `<div class="hr"></div><button type="button" class="mi lng" role="menuitemcheckbox" aria-checked="${!BTBuddy.hidden()}" data-k="buddy" data-act="buddy"><span class="tx">${esc(t("topbar.buddy"))}</span>${BTBuddy.hidden() ? "" : ICO.check}</button>`
@@ -266,7 +282,7 @@ const BTBar = (function () {
       + `<button type="button" class="mi" data-k="s:bench" data-act="bench"><span class="tx">${esc(t("topbar.bench"))}</span></button>`, t("topbar.share"));
   }
   function markup() {
-    if (locked && !M) return `<a class="brand" href="./" data-view="console" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt for RTX 40-Series</span></a>${verTag()}<span class="locked">${esc(t("ui.locked"))}</span>`;
+    if (locked && !M) return `<a class="brand" href="./" data-view="console" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt for RTX 40-Series</span></a>${verTag()}<span class="sep"></span><span class="locked">${esc(t("ui.locked"))}</span>`;
     const v = view();
     if (v.name) lastName = v.name;
     const nm = v.name || (v.off ? lastName : "");
@@ -299,7 +315,7 @@ const BTBar = (function () {
     top.innerHTML = h;
     if (was) { const el = top.querySelector(`[data-k="${CSS.escape(was)}"]`); if (el && !el.disabled) el.focus(); }
   }
-  function closeAll() { if (open) { open = null; render(); } }
+  function closeAll() { if (open || confirmStop) { open = null; confirmStop = false; clearTimeout(stopTimer); render(); } }
 
   function copyText(text) {
     return (async () => {
@@ -316,7 +332,7 @@ const BTBar = (function () {
     const el = e.target.closest("[data-dd],[data-lang],[data-act]");
     if (!el) { if (!e.target.closest(".pp")) closeAll(); return; }
     if (el.getAttribute("aria-disabled") === "true" || el.disabled) return;
-    if (el.dataset.dd) { open = open === el.dataset.dd ? null : el.dataset.dd; render(); if (open) { const f = top.querySelector(".pp [aria-checked=true]:not(:disabled), .pp button.mi:not(:disabled), .pp .ib:not([aria-disabled])"); if (f) f.focus(); } return; }
+    if (el.dataset.dd) { open = open === el.dataset.dd ? null : el.dataset.dd; confirmStop = false; clearTimeout(stopTimer); render(); if (open) { const f = top.querySelector(".pp [aria-checked=true]:not(:disabled), .pp button.mi:not(:disabled), .pp .ib:not([aria-disabled])"); if (f) f.focus(); } return; }
     // a language pick closes the menu like any other pick; the switch then redraws the console in place
     if (el.dataset.lang) { open = null; BTI18N.setLang(el.dataset.lang); render(); return; }
     const a = el.dataset.act, id = el.dataset.id;
@@ -326,6 +342,8 @@ const BTBar = (function () {
       open = null; render();
       if (m) control(a === "unrow" ? "v1/unload" : a === "rload" || m.parked_mib != null ? "v1/load" : a === "rsleep" ? "sleep" : "wake", id);
     }
+    else if (a === "askStop") { confirmStop = true; clearTimeout(stopTimer); stopTimer = setTimeout(() => { confirmStop = false; render(); }, 3000); render(); const f = top.querySelector('[data-k="x:ok"]'); if (f) f.focus(); }
+    else if (a === "stop") { confirmStop = false; clearTimeout(stopTimer); open = null; render(); control("shutdown", null); }
     else if (a === "copy") {
       copyText(location.host).then(ok => { if (!ok) return; copied = true; render(); clearTimeout(copyTimer); copyTimer = setTimeout(() => { copied = false; render(); }, 1500); });
     }
