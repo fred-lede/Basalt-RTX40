@@ -29,8 +29,13 @@ namespace basalt::models::museglimmer {
 
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
-constexpr int kChunk = 2048;
+constexpr int kChunk = 4096;
 constexpr int kNativeChunk = 512;
+constexpr int kCheckpointGrid = 2048;
+/// An interval that cuts a full chunk in half keeps the smaller grid throughout the read.
+constexpr int prompt_grid(int64_t interval) {
+    return interval % kChunk ? kCheckpointGrid : kChunk;
+}
 
 /// A lone DFlash session can check a greedy lookup proposal in more target rows than its neural block has: a full batch
 /// on an NVFP4 pack, two blocks on an STQ pack, whose products and decode scratch grow with the rows.
@@ -40,7 +45,8 @@ inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool spl
     if (split && (req.gpus.cards.size() != 2 || req.gpus.diag_same || req.gpus.cards[0].device == req.gpus.cards[1].device))
         return kRows;
     const bool lone = req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows;
-    if (!lone || pack.mx8 || (pack.has_stq && split)) return kRows;   // an 8-bit pack or a split STQ keeps the block width
+    // an 8-bit pack, a native one (its scratch holds a block) or a split STQ keeps the block width
+    if (!lone || pack.mx8 || pack.geo.native || (pack.has_stq && split)) return kRows;
     return pack.has_stq ? 2 * kRows : kLookupRows;
 }
 
@@ -63,6 +69,12 @@ int lookup_limit(const Pools& pools, int64_t pos) {
 /// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
 constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
+/// Whether a tap follows layer `l`.
+constexpr bool tap_after(int l) {
+    for (int j = 0; j < kTaps; ++j)
+        if (kTapLayers[j] == l) return true;
+    return false;
+}
 
 /// Device scratch shared by the products of one serial window.
 struct NativeWork {
