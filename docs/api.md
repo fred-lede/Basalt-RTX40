@@ -13,12 +13,22 @@ check that both pages still render.
   `/status`, `/v1/status`) and the controls (`/v1/load`, `/v1/unload`, `/sleep`, `/wake`, `/pause`, `/v1/vram`,
   `/v1/trace`, `/v1/cache/clear`, `/v1/answer_now`), with the llama.cpp and KoboldCpp compatibility routes
   (`/apply-template`, `/api/v1/generate`, `/api/extra/generate/stream`, `/api/extra/tokencount`).
+- When the engine reports timings, `/v1/responses` includes `timings` next to `usage` in a plain reply.
+  In a stream, `timings` sits next to `response` on the `response.completed` or `response.incomplete` event.
+- On `/v1/responses`, replay a `custom_tool_call` with its text `input` and return a `custom_tool_call_output`
+  with the same `call_id`. For client-side tool search, replay the `tool_search_call` and a `tool_search_output`
+  listing the tools or namespaces found. Keep `tool_search` in `tools` to make discovered functions available
+  to the model. Replay advertises only entries with `type: "function"` or no `type`, including namespace
+  members. To make a `custom` tool available, declare it directly in `tools` or in a namespace there.
+  An `additional_tools` item supplies tool definitions only when the top-level `tools` field is absent.
 - On `/v1/responses`, replayed `compaction` or `context_compaction` snapshots leave one
   `[Compacted context unavailable]` notice in the system prompt. Send readable conversation items too.
   A snapshot alone returns HTTP 400.
 - A `system` or `developer` message after the first keeps its role and its place on Muse Glimmer and Mistral 5 Nano,
   whose prompt formats take a system turn anywhere. On the other models it is sent as a user message in its place, and so
   is one that holds a picture.
+- On `/v1/messages`, set `"is_error": true` on a failed `tool_result`. The model sees `[tool error]`
+  before the result, including any pictures. Omitting the flag or setting it to `false` leaves the result unchanged.
 - On `/v1/messages` and `/v1/messages/count_tokens`, tools with `defer_loading: true` stay out of the prompt
   prefix. A client-side search returns `{"type": "tool_reference", "tool_name": "read_file"}` blocks inside
   `tool_result.content`. Keep the deferred definitions in `tools` on later turns so each search result can
@@ -68,13 +78,19 @@ check that both pages still render.
   # the chunks continue the session either way. A client that streams the body (chunked) instead
   # feeds the session while it runs - the route reads both encodings alike.
   ```
-- A streamed tool call that never gets its end keeps its arguments as far as they came, so they do not parse as JSON.
-  When `max_tokens` cut it off, the reply ends with `length` (`max_tokens` on `/v1/messages`, `incomplete` on
-  `/v1/responses`). Without streaming such a call is left out of the reply.
+- When `max_tokens` cuts off a tool call, the server leaves partial streamed arguments open. Check the finish reason
+  before running a tool. The arguments may already be valid JSON when the stream ends before the call's closing marker.
+  A truncated reply ends with `length` (`max_tokens` on `/v1/messages`, `incomplete` on `/v1/responses`).
+  A non-streaming reply omits the unfinished call.
+- On `/v1/chat/completions`, check `finish_reason` even when there are no `tool_calls`. A reply ending in
+  `"length"` can describe the next step and run out of tokens before the call starts. Treat that step as incomplete.
+  If `fit-max-tokens` shortened the output cap, compact the conversation before retrying. If the requested
+  `max_tokens` was too small, raise it within the available context. Keep the results of tools already run.
 - Authentication follows the server's `--api-key`: `Authorization: Bearer KEY` or `x-api-key`. The document and
   the two pages need no key; they carry none of the server's state.
-- On `/v1/chat/completions` and `/v1/messages`, an image content part may name a `uuid`. Send its data or URL on
-  the first request; later requests may send `{"type":"image_url","image_url":null,"uuid":"frame-1"}`.
+- On `/v1/chat/completions`, `/v1/responses`, `/v1/messages` and `/v1/messages/count_tokens`, an image part may
+  name a `uuid`. On Responses use `input_image` in a message or in a function or custom tool's output.
+  Send its data or URL on the first request. Later requests may send `{"type":"image_url","image_url":null,"uuid":"frame-1"}`.
   This also works for an image in a tool result's content.
   With an API key the references belong to that key. Without a key, save the response's
   `X-Basalt-Image-Session` header and send it on later requests. Knowing an image UUID alone grants no access.

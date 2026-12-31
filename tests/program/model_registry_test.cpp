@@ -30,17 +30,18 @@ basalt::core::Json parse(const std::string& text) {
 // A meta section with this architecture, key prefix and shape (experts < 0: no expert_count key), these tensors ({"type", bytes})
 // and this pack name (empty: no name key).
 std::string meta_text(const std::string& arch, const std::string& prefix, int layers, int width, int experts, const std::string& tensors = "{}",
-                      const std::string& name = "") {
+                      const std::string& name = "", const std::string& hf_config = "") {
     std::string kv = "{\"general.architecture\":\"" + arch + "\",\"" + prefix + ".block_count\":" + std::to_string(layers) + ",\"" + prefix +
                      ".embedding_length\":" + std::to_string(width);
     if (experts >= 0) kv += ",\"" + prefix + ".expert_count\":" + std::to_string(experts);
     std::string out = "{\"gguf_kv\":" + kv + "}";
+    if (!hf_config.empty()) out += ",\"hf_config\":" + hf_config;
     if (!name.empty()) out += ",\"name\":\"" + name + "\"";
     return out + ",\"tensors\":" + tensors + "}";
 }
 PackIdentity identify(const std::string& arch, const std::string& prefix, int layers, int width, int experts, const std::string& layout = "",
-                      const std::string& tensors = "{}", const std::string& name = "") {
-    return identify_pack_meta(parse(meta_text(arch, prefix, layers, width, experts, tensors, name)), layout);
+                      const std::string& tensors = "{}", const std::string& name = "", const std::string& hf_config = "") {
+    return identify_pack_meta(parse(meta_text(arch, prefix, layers, width, experts, tensors, name, hf_config)), layout);
 }
 const std::string kNvfp4Layout = "# experts v6: layer gu_type d_type offset blob_bytes\n0 40 40 0 100\n1 40 40 100 100\n";
 }  // namespace
@@ -62,13 +63,15 @@ int main(int argc, char** argv) {
     }
 
     // the shape of each model, by name
-    struct Shape { const char* model; const char* arch; const char* prefix; int layers, width, experts; const char* kv; };
+    struct Shape { const char* model; const char* arch; const char* prefix; int layers, width, experts; const char* kv; const char* extra = ""; };
     const Shape shapes[] = {
         {"Qwen4-35B-A3B", "qwen4exp", "qwen4exp", 40, 2048, 256, ""},      {"Qwen3.8-Flash-Next", "qwen4exp", "qwen4exp", 48, 2560, 512, ""},
         {"Qwen3.6-35B-A3B", "qwen35moe", "qwen35moe", 40, 2048, 256, ""},   {"Qwen3.8-27B", "qwen35", "qwen35", 64, 5120, -1, ""},
         {"Gemma-4-26B-A4B", "gemma4", "gemma4", 30, 2816, 128, ""},         {"Gemma-4-31B", "gemma4", "gemma4", 60, 5376, -1, ""},
         {"Gemma-4-12B", "gemma4", "gemma4", 48, 3840, -1, ""},              {"Inkling-2-Mini", "inkling2", "inkling2", 24, 2304, 128, ""},
-        {"DeepSeek-V4.1-Flash", "deepseek41", "deepseek41", 40, 5120, 384, "fp8"}, {"Hy4-flash", "hy4flash", "hy_v4_flash", 42, 3072, 512, ""},
+        {"DeepSeek-V4.1-Flash", "deepseek41", "deepseek41", 40, 5120, 384, "fp8"},
+        {"Hy4.1-flash", "hy4flash", "hy_v4_flash", 42, 3072, 512, "int8", R"(,"hf_config":{"dfly_logit_correction_rank":128})"},
+        {"Hy4-flash", "hy4flash", "hy_v4_flash", 42, 3072, 512, ""},
         {"ERNIE-5.5-Flash", "ernie55", "ernie55", 43, 4096, 512, "fp8"},       {"GLM-5.3-Flash", "glm5next", "glm5-next", 46, 4096, 288, ""},
         {"Mistral-5-Nano", "mistral5", "mistral5", 72, 3072, 512, ""},       {"Muse-Glimmer-1.5-30B", "museglimmer", "museglimmer", 52, 6656, -1, ""},
     };
@@ -79,7 +82,9 @@ int main(int argc, char** argv) {
     check(n == n_shapes, "one test shape per table entry", std::to_string(n));
     for (size_t i = 0; i < std::min(n, n_shapes); ++i) {
         const Shape& s = shapes[i];
-        const PackIdentity id = identify(s.arch, s.prefix, s.layers, s.width, s.experts);
+        auto text = meta_text(s.arch, s.prefix, s.layers, s.width, s.experts);
+        text.insert(text.size() - 1, s.extra);
+        const PackIdentity id = identify_pack_meta(parse(text), "");
         check(id.known && id.model == s.model && id.model == table[i].model && id.community_kv == s.kv, std::string("identifies ") + s.model, id.model);
     }
 
@@ -89,6 +94,9 @@ int main(int argc, char** argv) {
     check(identify("gemma4", "gemma4", 48, 3840, 128).model == "Unknown", "Gemma 4 12B with experts is Unknown");
     check(identify("glm5-next", "glm5-next", 46, 4096, 288).model == "GLM-5.3-Flash" && identify("glm5next", "glm5-next", 46, 4096, 288).known,
           "GLM-5.3-Flash under both architecture names");
+    check(identify("hy4flash", "hy_v4_flash", 42, 3072, 512, "", "{}", "", "{\"dfly_logit_correction_rank\":128}").model == "Hy4.1-flash" &&
+          identify("hy4flash", "hy_v4_flash", 42, 3072, 512, "", "{}", "", "{\"dfly_logit_correction_rank\":64}").model == "Hy4-flash",
+          "Hy4.1-flash split by the logit correction rank");
     check(identify("nonesuch", "nonesuch", 1, 1, 1).model == "Unknown" && identify_pack_meta(parse("{}"), "").model == "Unknown", "unknown architecture and empty meta");
     check(identify("qwen4exp", "qwen4exp", 41, 2048, 256).quant == "Unknown", "no format recorded is Unknown");
 
@@ -115,6 +123,19 @@ int main(int argc, char** argv) {
     check(identify("qwen4exp", "qwen4exp", 40, 2048, 256, "0 22 42 0 5174400\n1 22 20 5174400 5174401\n").quant == "IQ2_S", "a bare majority names the pack");
     check(identify("qwen4exp", "qwen4exp", 40, 2048, 256, "0 23 20 0 5174400\n1 22 42 5174400 5174400\n").quant == "Unknown", "an exact tie has no majority");
     check(identify("qwen4exp", "qwen4exp", 40, 2048, 256, "0 22 42 0 0\n1 23 20 0 0\n").quant == "Unknown", "zero-byte rows still vote");
+    // a mix chosen by layer at conversion: the main type the meta records and then the others, whichever holds more bytes
+    const auto recorded = [](const std::string& from, const std::string& layout, const std::string& name = "") {
+        std::string text = meta_text("hy4flash", "hy_v4_flash", 42, 3072, 512, "{}", name);
+        text.insert(text.size() - 1, ",\"quantized_from\":" + from);
+        return identify_pack_meta(parse(text), layout).quant;
+    };
+    const std::string mixed = "1 13 13 0 600\n17 14 14 600 500\n";
+    check(recorded("{\"expert_variant\":\"Q6_K\"}", mixed) == "Q6_K-Q5_K", "a recorded mix is named by its types, the main one first",
+          recorded("{\"expert_variant\":\"Q6_K\"}", mixed));
+    check(recorded("{\"expert_variant\":\"Q5_K\"}", "1 13 13 0 600\n17 13 13 600 600\n") == "Q5_K", "a pack of one recorded type is that type");
+    check(recorded("{\"expert_variant\":\"NVFP4\"}", mixed) == "Q5_K" && recorded("{}", mixed) == "Q5_K" && recorded("\"BF16\"", mixed) == "Q5_K",
+          "a mix that records none of its types takes the majority");
+    check(recorded("{\"expert_variant\":\"Q6_K\"}", mixed, "Some Pack UD-Q5_K_XL") == "Q5_K_XL", "the UD tag comes before a recorded mix");
     // no experts: the dense weights' format, the quantized type with the most bytes
     check(identify("qwen35", "qwen35", 64, 5120, -1, "", "{\"a\":{\"type\":\"NVFP4_PLANES\",\"bytes\":900},\"b\":{\"type\":\"Q8_0\",\"bytes\":50},\"c\":{\"type\":\"BF16\",\"bytes\":9999}}").quant == "NVFP4",
           "NVFP4_PLANES dense is NVFP4, full precision tensors do not vote");
