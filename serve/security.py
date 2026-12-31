@@ -355,43 +355,6 @@ def loopback_request(client_address, headers) -> bool:
     return len(hosts) == 1 and _loopback_host(hosts[0])
 
 
-def own_page(headers) -> bool:
-    """Whether a request is a script's of the page this server itself served: its one Origin is http(s) on exactly the
-    address in its one Host header, and a browser that says where the request comes from says the same origin. Neither
-    --cors-origin nor --allowed-host widens it, and a request without an Origin is not a page's."""
-    origins, hosts = headers.get_all("Origin") or [], headers.get_all("Host") or []
-    if len(origins) != 1 or len(hosts) != 1:
-        return False
-    scheme, sep, rest = origins[0].strip().lower().partition("://")
-    return (bool(sep) and scheme in ("http", "https") and bool(rest) and rest == hosts[0].strip().lower()
-            and all(v.strip().lower() == "same-origin" for v in headers.get_all("Sec-Fetch-Site") or []))
-
-
-def on_private_network(client_address, headers, names) -> bool:
-    """Whether a request comes straight from a private network, under an IP address or a name this server answers to
-    (`names`, host_names_for). The names count even where --allowed-host * turned the Host check off: a site's page that
-    points its own name here (DNS rebinding) is its own origin, and only the name gives it away."""
-    hosts = headers.get_all("Host") or [] if headers is not None else []
-    return (private_peer(peer_of(client_address)) and not _passed_on(headers)
-            and len(hosts) == 1 and bool(hosts[0].strip()) and host_allowed(hosts[0], names))
-
-
-def may_edit(client_address, headers, api_key: str, names=()) -> bool:
-    """Whether a client that passed the API key check may change the config file: whoever has the key and, where there is
-    none, only this machine and its private network."""
-    return bool(api_key) or not _elsewhere(client_address, headers) or on_private_network(client_address, headers, names)
-
-
-def may_save(client_address, headers, api_key: str, names=()) -> bool:
-    """may_edit(), for a request that changes something: only from the server's own page."""
-    return own_page(headers) and may_edit(client_address, headers, api_key, names)
-
-
-def on_this_machine(client_address, headers) -> bool:
-    """Whether a request is from the server's own page in a browser on this machine, key or not."""
-    return own_page(headers) and not _elsewhere(client_address, headers)
-
-
 def origins_of(value, key: str, wildcard: bool) -> list[str]:
     """An origin or list of origins (scheme://host[:port], no path); "*" only when `wildcard`; a bad entry raises."""
     if value is None or value == "" or value == []:
